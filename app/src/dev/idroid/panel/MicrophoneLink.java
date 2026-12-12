@@ -23,8 +23,9 @@ import java.nio.ByteOrder;
  * Android microphone endpoint for iDroid's guest CoreAudio input device.
  *
  * The guest opens its microphone device only while an iOS client is recording or in a call.
- * The kernel then listens on the panel port + 2; this client connects, asks for Android's
- * RECORD_AUDIO permission on demand, and sends 48 kHz mono PCM16 samples.
+ * iDroid creates an app-private Unix socket for that device; this client connects, verifies
+ * the peer UID, asks for Android's RECORD_AUDIO permission on demand, and sends 48 kHz mono
+ * PCM16 samples.
  */
 final class MicrophoneLink {
     static final int REQUEST = 72;
@@ -128,7 +129,7 @@ final class MicrophoneLink {
                     throw new IOException("Microphone socket has an unexpected peer UID");
                 activeSocket = socket;
 
-                // The TCP listener exists only while the guest input device is active.
+                // The private socket exists only while the guest input device is active.
                 // Do not request Android's microphone permission for ordinary iDroid use.
                 if (!hasPermission() && !requestPermission()) {
                     if (permissionDenied) {
