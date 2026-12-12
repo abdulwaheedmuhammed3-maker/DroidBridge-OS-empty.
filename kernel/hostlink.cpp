@@ -671,7 +671,6 @@ void* audio_main(void* arg) {
 // ---- the microphone ----
 
 constexpr uint32_t kMicrophoneMagic = 0x494D4449;  // 'IDMI'
-const char* g_microphone_socket = nullptr;
 
 struct MicrophoneArgs {
   int sink;
@@ -777,6 +776,32 @@ void* microphone_main(void* arg) {
   if (g_microphone_socket) unlink(g_microphone_socket);
   close(sink);
   return nullptr;
+}
+
+}  // namespace
+
+const char* g_microphone_socket = nullptr;
+
+int audio_open(bool cloexec) {
+  g_audio_owner = getpid();  // the speaker's server: it, and no other, reports the volume
+  // Records, so that a write is taken whole or not at all.
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
+  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int e = create_host_thread(&t, &attr, audio_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
+  pthread_attr_destroy(&attr);
+  if (e != 0) {
+    close(pair[0]);
+    close(pair[1]);
+    errno = e;
+    return -1;
+  }
+  return pair[1];
 }
 
 int microphone_open(bool cloexec) {
