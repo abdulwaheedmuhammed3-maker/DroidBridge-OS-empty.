@@ -156,6 +156,10 @@ jobs:
           if grep -E '^build-apk\.sh: no (build/|Go:)' build/apk.log; then exit 1; fi
           NAME=iDroid-Fork-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-Fork-$(git rev-parse --short HEAD)
+          PACKAGE=$("$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/aapt" dump badging build/apk/idroid.apk | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")
+          if [ "$PACKAGE" != "dev.idroid.panel.fork" ]; then
+            echo "::error::Expected isolated package dev.idroid.panel.fork, got $PACKAGE"; exit 1
+          fi
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
           (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
