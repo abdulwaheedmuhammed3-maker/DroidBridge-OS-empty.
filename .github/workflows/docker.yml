@@ -63,7 +63,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          # The fork's GitHub repository name ends with a period, which is not valid in a Docker tag.
+          # Use a stable, valid image name under the same owner's GHCR namespace.
+          images: ghcr.io/${{ github.repository_owner }}/droidbridge-os
           flavor: |
             latest=false
           tags: |
