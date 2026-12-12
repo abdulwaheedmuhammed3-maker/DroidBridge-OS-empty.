@@ -174,7 +174,7 @@ public final class SettingsActivity extends Activity {
             row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                     v -> { Installer.recover(this); InstallHistory.show(this); });
         }
-        if (current == Device.PHONE && MainActivity.hasPip(this)) {
+        if (current.phone() && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             ui.switchRow(g, getString(R.string.settings_pip),
@@ -194,9 +194,10 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
-        if (Device.current(this) == Device.PHONE) {
-            android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
+        if (current.phone()) {
+            android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.prefs(current), MODE_PRIVATE);
+            PhoneDisplay display = new PhoneDisplay(current,
+                    prefs.getInt(PhoneDisplay.WIDTH, current.panelWidth / 3),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
@@ -223,7 +224,7 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
-        if (Device.current(this) == Device.PHONE) {
+        if (current.phone()) {
             // The features of the running iOS, apart from how it is shown.
             LinearLayout guest = group(null);
             row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
@@ -292,7 +293,8 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
             if (n == (zoom ? current.points : current.scale)) checked = i;
-            PhoneDisplay mode = zoom ? new PhoneDisplay(n, current.scale) : new PhoneDisplay(current.points, n);
+            PhoneDisplay mode = zoom ? new PhoneDisplay(current.device, n, current.scale)
+                    : new PhoneDisplay(current.device, current.points, n);
             labels[i] = zoom ? getString(R.string.phone_points, n) : n + "× · " + mode.mode();
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
