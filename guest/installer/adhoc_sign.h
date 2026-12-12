@@ -220,9 +220,10 @@ static inline bool adhoc_build_entitlements(const char* identifier, const char* 
       !adhoc_append(out->xml, sizeof out->xml, &x, xml_tail, sizeof xml_tail - 1u)) return false;
   out->xml_len = x;
 
-  // DER property-list form: APPLICATION 16 { INTEGER 1, [16] SEQUENCE OF
-  // SEQUENCE { UTF8String key, DER value } }. The keychain group value is a SEQUENCE
-  // containing one UTF8String. Keys are emitted in lexicographic order.
+  // DER property-list form: APPLICATION 16 { INTEGER 1, [16] constructed {
+  // SEQUENCE { UTF8String key, DER value }, ... } }. The context-specific dictionary
+  // directly contains its key/value SEQUENCE entries (there is no extra outer SEQUENCE).
+  // The keychain group value is a SEQUENCE containing one UTF8String.
   uint8_t pairs[ADHOC_ENTITLEMENTS_CAP], pair[2048], value[1200];
   size_t pairs_len = 0, pair_len = 0, value_len = 0;
   if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, "application-identifier") ||
@@ -246,16 +247,11 @@ static inline bool adhoc_build_entitlements(const char* identifier, const char* 
       !adhoc_append(pair, sizeof pair, &pair_len, group_array, group_array_len) ||
       !adhoc_der_tlv(pairs, sizeof pairs, &pairs_len, seq_tag, sizeof seq_tag, pair, pair_len)) return false;
 
-  uint8_t dictionary[ADHOC_ENTITLEMENTS_CAP];
-  size_t dictionary_len = 0;
-  if (!adhoc_der_tlv(dictionary, sizeof dictionary, &dictionary_len,
-                     seq_tag, sizeof seq_tag, pairs, pairs_len)) return false;
-
   static const uint8_t context16[] = {0xbf, 0x10};
   uint8_t context[ADHOC_ENTITLEMENTS_CAP];
   size_t context_len = 0;
   if (!adhoc_der_tlv(context, sizeof context, &context_len,
-                     context16, sizeof context16, dictionary, dictionary_len)) return false;
+                     context16, sizeof context16, pairs, pairs_len)) return false;
 
   static const uint8_t integer_one[] = {0x02, 0x01, 0x01};
   uint8_t root_content[ADHOC_ENTITLEMENTS_CAP];
