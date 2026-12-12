@@ -45,6 +45,7 @@ final class MicrophoneLink {
     private boolean permissionGranted;
     private int port;
     private Thread thread;
+    private volatile Socket activeSocket;
 
     MicrophoneLink(Activity activity) {
         this.activity = activity;
@@ -67,6 +68,10 @@ final class MicrophoneLink {
         }
         synchronized (permissionLock) {
             permissionLock.notifyAll();
+        }
+        Socket s = activeSocket;
+        if (s != null) {
+            try { s.close(); } catch (IOException ignored) { }
         }
         if (t != null) t.interrupt();
     }
@@ -120,6 +125,7 @@ final class MicrophoneLink {
             try (Socket socket = new Socket()) {
                 socket.connect(new InetSocketAddress("127.0.0.1", port), 1000);
                 socket.setTcpNoDelay(true);
+                activeSocket = socket;
 
                 // The TCP listener exists only while the guest input device is active.
                 // Do not request Android's microphone permission for ordinary iDroid use.
@@ -178,6 +184,8 @@ final class MicrophoneLink {
                 }
             } catch (IOException | SecurityException | IllegalStateException e) {
                 if (running && !permissionDenied) Log.w(TAG, "Microphone capture disconnected", e);
+            } finally {
+                activeSocket = null;
             }
 
             if (running && !permissionDenied) {
