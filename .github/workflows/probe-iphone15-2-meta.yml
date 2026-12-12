@@ -1,0 +1,94 @@
+name: Probe iPhone 14 Pro IPSW metadata
+
+on:
+  push:
+    branches: [probe/iphone15-2-meta]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read Apple IPSW ZIP central directory using HTTP range requests
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import struct
+          import urllib.request
+
+          url = "https://updates.cdn-apple.com/2026FallFCS/c8706739-7c62-4ce1-82dd-5cae7bb63fbe/iPhone15,2_27.2.1_24B156_Restore.ipsw"
+
+          def get_range(start=None, end=None, suffix=None):
+              req = urllib.request.Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "iDroid-firmware-metadata-probe"})
+              if suffix is not None:
+                  req.add_header("Range", f"bytes=-{suffix}")
+              else:
+                  req.add_header("Range", f"bytes={start}-{end}")
+              with urllib.request.urlopen(req, timeout=60) as response:
+                  data = response.read()
+                  cr = response.headers.get("Content-Range", "")
+                  print("HTTP", response.status, "Content-Range", cr, "bytes", len(data))
+                  return data, cr
+
+          tail, content_range = get_range(suffix=65536)
+          if "/" not in content_range:
+              raise SystemExit("Apple CDN did not return a ranged response")
+          total_size = int(content_range.rsplit("/", 1)[1])
+          eocd = tail.rfind(b"PK\x05\x06")
+          if eocd < 0:
+              raise SystemExit("No ZIP end-of-central-directory record")
+          _, disk, cd_disk, disk_entries, entries, cd_size, cd_offset, comment_len = struct.unpack_from("<IHHHHIIH", tail, eocd)
+          if cd_size == 0xffffffff or cd_offset == 0xffffffff:
+              locator_off = eocd - 20
+              sig, zip64_disk, zip64_off, disks = struct.unpack_from("<IIQI", tail, locator_off)
+              if sig != 0x07064b50:
+                  raise SystemExit("Missing ZIP64 locator")
+              rec, _ = get_range(zip64_off, zip64_off + 55)
+              if struct.unpack_from("<I", rec, 0)[0] != 0x06064b50:
+                  raise SystemExit("Bad ZIP64 end record")
+              cd_size = struct.unpack_from("<Q", rec, 40)[0]
+              cd_offset = struct.unpack_from("<Q", rec, 48)[0]
+          if cd_size > 16 * 1024 * 1024:
+              raise SystemExit(f"Central directory unexpectedly large: {cd_size}")
+          cd, _ = get_range(cd_offset, cd_offset + cd_size - 1)
+          wanted = {
+              "Firmware/all_flash/DeviceTree.d73ap.im4p",
+              "141-10354-223.dmg.aea",
+              "141-09733-235.dmg.aea",
+          }
+          found = {}
+          p = 0
+          while p + 46 <= len(cd) and cd[p:p+4] == b"PK\x01\x02":
+              method = struct.unpack_from("<H", cd, p + 10)[0]
+              crc, csize, usize = struct.unpack_from("<III", cd, p + 16)
+              nlen, elen, clen = struct.unpack_from("<HHH", cd, p + 28)
+              lhoff = struct.unpack_from("<I", cd, p + 42)[0]
+              name = cd[p+46:p+46+nlen].decode("utf-8")
+              extra = cd[p+46+nlen:p+46+nlen+elen]
+              if csize == 0xffffffff or usize == 0xffffffff or lhoff == 0xffffffff:
+                  q = 0
+                  while q + 4 <= len(extra):
+                      xid, xlen = struct.unpack_from("<HH", extra, q)
+                      val = extra[q+4:q+4+xlen]
+                      if xid == 1:
+                          z = 0
+                          if usize == 0xffffffff:
+                              usize = struct.unpack_from("<Q", val, z)[0]; z += 8
+                          if csize == 0xffffffff:
+                              csize = struct.unpack_from("<Q", val, z)[0]; z += 8
+                          if lhoff == 0xffffffff:
+                              lhoff = struct.unpack_from("<Q", val, z)[0]
+                          break
+                      q += 4 + xlen
+              if name in wanted:
+                  found[name] = {"method": method, "crc32": f"0x{crc:08x}", "compressed_size": csize,
+                                 "uncompressed_size": usize, "local_header_offset": lhoff}
+              p += 46 + nlen + elen + clen
+          print("IPSW total size:", total_size)
+          for name in sorted(wanted):
+              print(name, found.get(name))
+          if set(found) != wanted:
+              raise SystemExit("Not all three required IPSW members were found")
+          PY
