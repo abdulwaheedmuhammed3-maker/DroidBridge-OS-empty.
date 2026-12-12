@@ -154,7 +154,7 @@ jobs:
           scripts/build-apk.sh | tee build/apk.log
           # Version metadata may be unknown on forks without tags; fail only when a runtime component is missing.
           if grep -E '^build-apk\.sh: no (build/|Go:)' build/apk.log; then exit 1; fi
-          NAME=iDroid-${GITHUB_REF_NAME//\//-}
+          NAME=iDroid-Fork-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-Fork-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
           (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
