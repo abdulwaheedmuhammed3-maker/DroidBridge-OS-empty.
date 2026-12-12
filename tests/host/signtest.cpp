@@ -236,6 +236,46 @@ static bool bytes_contain(const uint8_t* data, size_t len, const char* text) {
   return false;
 }
 
+static bool der_length_at(const uint8_t* data, size_t len, size_t* offset, size_t* value_len) {
+  if (*offset >= len) return false;
+  uint8_t first = data[(*offset)++];
+  if ((first & 0x80u) == 0) {
+    *value_len = first;
+    return *value_len <= len - *offset;
+  }
+  size_t count = first & 0x7fu;
+  if (count == 0 || count > sizeof(size_t) || count > len - *offset) return false;
+  size_t value = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (value > (SIZE_MAX >> 8)) return false;
+    value = (value << 8) | data[(*offset)++];
+  }
+  *value_len = value;
+  return value <= len - *offset;
+}
+
+static bool der_has_apple_entitlement_dictionary(const uint8_t* der, size_t len) {
+  if (len < 16 || der[0] != 0x7f || der[1] != 0x10) return false;
+  size_t off = 2, root_len = 0;
+  if (!der_length_at(der, len, &off, &root_len) || root_len != len - off) return false;
+  if (off + 3 > len || der[off] != 0x02 || der[off + 1] != 0x01 || der[off + 2] != 0x01)
+    return false;
+  off += 3;
+  if (off + 2 > len || der[off] != 0xbf || der[off + 1] != 0x10) return false;
+  off += 2;
+  size_t dictionary_len = 0;
+  if (!der_length_at(der, len, &off, &dictionary_len) || dictionary_len != len - off) return false;
+  // Apple's context-specific dictionary directly contains key/value SEQUENCEs.
+  // The first item must therefore be SEQUENCE { UTF8String key, UTF8String value },
+  // not another SEQUENCE wrapping the entire dictionary.
+  if (off + 3 > len || der[off] != 0x30) return false;
+  size_t entry_off = off + 1, entry_len = 0;
+  if (!der_length_at(der, len, &entry_off, &entry_len) ||
+      entry_off + entry_len > len || entry_off >= len || der[entry_off] != 0x0c)
+    return false;
+  return true;
+}
+
 static bool verify_keychain_slice(const uint8_t* d, size_t len, const char* want_ident,
                                   const char* want_team) {
   if (len < 32 || adhoc_le32(d) != ADHOC_MH_MAGIC_64) return false;
@@ -305,7 +345,7 @@ static bool verify_keychain_slice(const uint8_t* d, size_t len, const char* want
       !bytes_contain(xml + 8, xml_len - 8, "IDROIDAPPS.com.example.keychain") ||
       !bytes_contain(xml + 8, xml_len - 8, "keychain-access-groups") ||
       !bytes_contain(der + 8, der_len - 8, "IDROIDAPPS.com.example.keychain")) return false;
-  if (der[8] != 0x7f || der[9] != 0x10) return false;
+  if (!der_has_apple_entitlement_dictionary(der + 8, der_len - 8)) return false;
 
   uint8_t digest[32];
   adhoc_sha256(xml, xml_len, digest);
