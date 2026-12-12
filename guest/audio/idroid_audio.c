@@ -82,7 +82,7 @@ static const AudioStreamBasicDescription kFormat = {
     .mBitsPerChannel = 16,
 };
 
-// The actuator's: the same but for its one channel.
+// The phone's microphone: Android captures mono PCM16 and the guest reads it as input.
 static const AudioStreamBasicDescription kMicrophoneFormat = {
     .mSampleRate = kSampleRate,
     .mFormatID = kAudioFormatLinearPCM,
@@ -94,6 +94,7 @@ static const AudioStreamBasicDescription kMicrophoneFormat = {
     .mBitsPerChannel = 16,
 };
 
+// The actuator's: one channel, the waveform the phone's linear motor follows.
 static const AudioStreamBasicDescription kActuatorFormat = {
     .mSampleRate = kSampleRate,
     .mFormatID = kAudioFormatLinearPCM,
