@@ -65,7 +65,11 @@ enum AdhocSignResult {
 // Code-signature SuperBlob / CodeDirectory constants (XNU osfmk/kern/cs_blobs.h).
 #define ADHOC_CSMAGIC_EMBEDDED_SIGNATURE 0xFADE0CC0u
 #define ADHOC_CSMAGIC_CODEDIRECTORY 0xFADE0C02u
+#define ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS 0xFADE7171u
+#define ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xFADE7172u
 #define ADHOC_CSSLOT_CODEDIRECTORY 0u
+#define ADHOC_CSSLOT_ENTITLEMENTS 5u
+#define ADHOC_CSSLOT_DER_ENTITLEMENTS 7u
 #define ADHOC_CS_VERSION 0x20400u
 #define ADHOC_CS_ADHOC 0x2u
 #define ADHOC_CS_HASHTYPE_SHA256 2u
@@ -114,6 +118,168 @@ static inline void adhoc_put_be64(uint8_t* p, uint64_t v) {
 
 static inline uint64_t adhoc_align_up(uint64_t v, uint64_t a) {
   return (v + (a - 1u)) & ~(a - 1u);
+}
+
+
+// The app identifier and keychain group are synthetic, private to iDroid's installer.
+// They are not Apple-issued signing credentials and do not grant Apple push entitlements.
+#define ADHOC_INSTALLER_TEAM_ID "IDROIDAPPS"
+#define ADHOC_ENTITLEMENTS_CAP 4096u
+
+struct AdhocEntitlementPayloads {
+  uint8_t xml[ADHOC_ENTITLEMENTS_CAP];
+  size_t xml_len;
+  uint8_t der[ADHOC_ENTITLEMENTS_CAP];
+  size_t der_len;
+};
+
+static inline bool adhoc_append(uint8_t* out, size_t cap, size_t* used,
+                                const void* src, size_t len) {
+  if (*used > cap || len > cap - *used) return false;
+  if (len) memcpy(out + *used, src, len);
+  *used += len;
+  return true;
+}
+
+static inline bool adhoc_der_length(uint8_t* out, size_t cap, size_t* used, size_t len) {
+  if (len < 128u) {
+    uint8_t b = (uint8_t)len;
+    return adhoc_append(out, cap, used, &b, 1);
+  }
+  uint8_t bytes[sizeof(size_t)];
+  size_t n = 0, v = len;
+  while (v) {
+    bytes[sizeof bytes - 1u - n++] = (uint8_t)v;
+    v >>= 8;
+  }
+  uint8_t count = (uint8_t)(0x80u | n);
+  return adhoc_append(out, cap, used, &count, 1) &&
+         adhoc_append(out, cap, used, bytes + sizeof bytes - n, n);
+}
+
+static inline bool adhoc_der_tlv(uint8_t* out, size_t cap, size_t* used,
+                                 const uint8_t* tag, size_t tag_len,
+                                 const uint8_t* value, size_t value_len) {
+  return adhoc_append(out, cap, used, tag, tag_len) &&
+         adhoc_der_length(out, cap, used, value_len) &&
+         adhoc_append(out, cap, used, value, value_len);
+}
+
+static inline bool adhoc_der_utf8(uint8_t* out, size_t cap, size_t* used, const char* value) {
+  static const uint8_t tag[] = {0x0c};  // UTF8String
+  return adhoc_der_tlv(out, cap, used, tag, sizeof tag,
+                       (const uint8_t*)value, strlen(value));
+}
+
+static inline bool adhoc_der_pair(uint8_t* out, size_t cap, size_t* used,
+                                  const char* key, const uint8_t* value, size_t value_len) {
+  uint8_t pair[2048];
+  size_t pair_len = 0;
+  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, key) ||
+      !adhoc_append(pair, sizeof pair, &pair_len, value, value_len)) return false;
+  static const uint8_t sequence[] = {0x30};
+  return adhoc_der_tlv(out, cap, used, sequence, sizeof sequence, pair, pair_len);
+}
+
+static inline bool adhoc_xml_escaped(uint8_t* out, size_t cap, size_t* used, const char* value) {
+  for (const unsigned char* p = (const unsigned char*)value; *p; ++p) {
+    const char* replacement = NULL;
+    switch (*p) {
+      case '&': replacement = "&amp;"; break;
+      case '<': replacement = "&lt;"; break;
+      case '>': replacement = "&gt;"; break;
+      case '"': replacement = "&quot;"; break;
+      case '\'': replacement = "&apos;"; break;
+      default:
+        if (!adhoc_append(out, cap, used, p, 1)) return false;
+        continue;
+    }
+    if (!adhoc_append(out, cap, used, replacement, strlen(replacement))) return false;
+  }
+  return true;
+}
+
+static inline bool adhoc_build_entitlements(const char* identifier, const char* team,
+                                            struct AdhocEntitlementPayloads* out) {
+  if (!identifier || !*identifier || !team || !*team || !out) return false;
+  size_t id_len = strlen(identifier), team_len = strlen(team);
+  if (id_len > 1024u || team_len > 32u) return false;
+  char app_id[1100];
+  int app_n = snprintf(app_id, sizeof app_id, "%s.%s", team, identifier);
+  if (app_n <= 0 || (size_t)app_n >= sizeof app_id) return false;
+
+  static const char xml_head[] =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+      "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+      "<plist version=\"1.0\"><dict>\n"
+      "<key>application-identifier</key><string>";
+  static const char xml_middle1[] =
+      "</string>\n<key>com.apple.developer.team-identifier</key><string>";
+  static const char xml_middle2[] =
+      "</string>\n<key>keychain-access-groups</key><array><string>";
+  static const char xml_tail[] = "</string></array>\n</dict></plist>\n";
+  size_t x = 0;
+  out->xml_len = 0;
+  if (!adhoc_append(out->xml, sizeof out->xml, &x, xml_head, sizeof xml_head - 1u) ||
+      !adhoc_xml_escaped(out->xml, sizeof out->xml, &x, app_id) ||
+      !adhoc_append(out->xml, sizeof out->xml, &x, xml_middle1, sizeof xml_middle1 - 1u) ||
+      !adhoc_xml_escaped(out->xml, sizeof out->xml, &x, team) ||
+      !adhoc_append(out->xml, sizeof out->xml, &x, xml_middle2, sizeof xml_middle2 - 1u) ||
+      !adhoc_xml_escaped(out->xml, sizeof out->xml, &x, app_id) ||
+      !adhoc_append(out->xml, sizeof out->xml, &x, xml_tail, sizeof xml_tail - 1u)) return false;
+  out->xml_len = x;
+
+  // DER property-list form: APPLICATION 16 { INTEGER 1, [16] SEQUENCE OF
+  // SEQUENCE { UTF8String key, DER value } }. The keychain group value is a SEQUENCE
+  // containing one UTF8String. Keys are emitted in lexicographic order.
+  uint8_t pairs[ADHOC_ENTITLEMENTS_CAP], pair[2048], value[1200];
+  size_t pairs_len = 0, pair_len = 0, value_len = 0;
+  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, "application-identifier") ||
+      !adhoc_der_utf8(pair, sizeof pair, &pair_len, app_id)) return false;
+  static const uint8_t seq_tag[] = {0x30};
+  if (!adhoc_der_tlv(pairs, sizeof pairs, &pairs_len, seq_tag, sizeof seq_tag, pair, pair_len)) return false;
+
+  pair_len = 0;
+  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, "com.apple.developer.team-identifier") ||
+      !adhoc_der_utf8(pair, sizeof pair, &pair_len, team) ||
+      !adhoc_der_tlv(pairs, sizeof pairs, &pairs_len, seq_tag, sizeof seq_tag, pair, pair_len)) return false;
+
+  value_len = 0;
+  if (!adhoc_der_utf8(value, sizeof value, &value_len, app_id)) return false;
+  uint8_t group_array[1300];
+  size_t group_array_len = 0;
+  if (!adhoc_der_tlv(group_array, sizeof group_array, &group_array_len,
+                     seq_tag, sizeof seq_tag, value, value_len)) return false;
+  pair_len = 0;
+  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, "keychain-access-groups") ||
+      !adhoc_append(pair, sizeof pair, &pair_len, group_array, group_array_len) ||
+      !adhoc_der_tlv(pairs, sizeof pairs, &pairs_len, seq_tag, sizeof seq_tag, pair, pair_len)) return false;
+
+  uint8_t dictionary[ADHOC_ENTITLEMENTS_CAP];
+  size_t dictionary_len = 0;
+  if (!adhoc_der_tlv(dictionary, sizeof dictionary, &dictionary_len,
+                     seq_tag, sizeof seq_tag, pairs, pairs_len)) return false;
+
+  static const uint8_t context16[] = {0xbf, 0x10};
+  uint8_t context[ADHOC_ENTITLEMENTS_CAP];
+  size_t context_len = 0;
+  if (!adhoc_der_tlv(context, sizeof context, &context_len,
+                     context16, sizeof context16, dictionary, dictionary_len)) return false;
+
+  static const uint8_t integer_one[] = {0x02, 0x01, 0x01};
+  uint8_t root_content[ADHOC_ENTITLEMENTS_CAP];
+  size_t root_content_len = 0;
+  if (!adhoc_append(root_content, sizeof root_content, &root_content_len,
+                    integer_one, sizeof integer_one) ||
+      !adhoc_append(root_content, sizeof root_content, &root_content_len,
+                    context, context_len)) return false;
+
+  static const uint8_t application16[] = {0x7f, 0x10};
+  out->der_len = 0;
+  if (!adhoc_der_tlv(out->der, sizeof out->der, &out->der_len,
+                     application16, sizeof application16, root_content, root_content_len)) return false;
+  return true;
 }
 
 // ---- FIPS 180-4 SHA-256 --------------------------------------------------------------------
