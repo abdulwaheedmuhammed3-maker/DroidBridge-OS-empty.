@@ -540,7 +540,9 @@ static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef driver
 }
 
 static int device_index(AudioObjectID device) {
-  return device == kObjDevice ? kSpeaker : device == kObjActuator ? kActuator : -1;
+  return device == kObjDevice ? kSpeaker :
+         device == kObjActuator ? kActuator :
+         device == kObjMicrophone ? kMicrophone : -1;
 }
 
 static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
@@ -551,6 +553,15 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
     gPeriods[i] = 0;
     gAnchorHostTime[i] = mach_absolute_time();
     if (i == kActuator) haptic_open();  // anew: the app that was there may be gone, or back
+    if (i == kMicrophone) {
+      gMicrophone = open("/dev/idroid-mic", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+      if (gMicrophone < 0) {
+        --gIOClients[i];
+        pthread_mutex_unlock(&gLock);
+        os_log_error(gLog, "cannot open /dev/idroid-mic: %{public}s", strerror(errno));
+        return kAudioHardwareUnspecifiedError;
+      }
+    }
   }
   UInt32 n = gIOClients[i];
   pthread_mutex_unlock(&gLock);
@@ -564,6 +575,10 @@ static OSStatus StopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, 
   pthread_mutex_lock(&gLock);
   if (gIOClients[i]) --gIOClients[i];
   UInt32 n = gIOClients[i];
+  if (i == kMicrophone && n == 0 && gMicrophone >= 0) {
+    close(gMicrophone);
+    gMicrophone = -1;
+  }
   pthread_mutex_unlock(&gLock);
   os_log(gLog, "device %u: IO stopped (client %u, %u running)", device, client, n);
   return kAudioHardwareNoError;
@@ -593,7 +608,9 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
                                   UInt32 operation, Boolean* outWillDo, Boolean* outWillDoInPlace) {
-  *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix;
+  *outWillDo = device == kObjMicrophone
+      ? operation == kAudioServerPlugInIOOperationReadInput
+      : operation == kAudioServerPlugInIOOperationWriteMix;
   *outWillDoInPlace = true;
   return kAudioHardwareNoError;
 }
@@ -606,6 +623,24 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef driver, AudioObjectI
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
                               void* mainBuffer, void* secondaryBuffer) {
+  if (stream == kObjMicrophoneStream) {
+    if (operation != kAudioServerPlugInIOOperationReadInput || !mainBuffer)
+      return kAudioHardwareNoError;
+    const size_t wanted = (size_t)frames * kMicrophoneBytesPerFrame;
+    size_t have = 0;
+    while (gMicrophone >= 0 && have < wanted) {
+      ssize_t n = read(gMicrophone, (uint8_t*)mainBuffer + have, wanted - have);
+      if (n > 0) {
+        have += (size_t)n;
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else {
+        break;  // no samples yet: the remainder of this input cycle is silence
+      }
+    }
+    if (have < wanted) memset((uint8_t*)mainBuffer + have, 0, wanted - have);
+    return kAudioHardwareNoError;
+  }
   if (operation != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
   if (stream == kObjActuatorStream) {
     // A cycle the app has no room for is lost; where there is no app, volume_reader looks for it.
