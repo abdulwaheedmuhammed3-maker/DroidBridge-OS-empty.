@@ -449,7 +449,7 @@ public final class MainActivity extends Activity {
             if (state != Kernel.State.FAILED && port > 0) {
                 startLink.start(port);
                 startSound.start(port + 1);
-                startMicrophone.start(port + 2);
+                startMicrophone.start();
             }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
             if (state == Kernel.State.FAILED)
