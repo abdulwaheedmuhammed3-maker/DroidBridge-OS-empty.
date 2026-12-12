@@ -385,6 +385,48 @@ int main() {
     unlink(p.c_str());
   }
 
+  // 2c. Nested unsigned framework binary: team ID, but no application keychain group.
+  {
+    std::string p = std::string(dir) + "/NestedFramework";
+    auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_DYLIB, 0x4000, 0x80);
+    check(write_file(p, raw.data(), raw.size()), "write nested framework executable");
+    check(adhoc_sign_file_with_team(p.c_str(), "com.example.framework", "IDROIDAPPS", false) ==
+              ADHOC_SIGN_SIGNED,
+          "sign nested framework with team ID only");
+    std::vector<uint8_t> signed_bytes;
+    check(read_file(p, &signed_bytes), "read team-only framework executable");
+    const uint8_t* d = signed_bytes.data();
+    uint32_t ncmds = adhoc_le32(d + 16), sizeofcmds = adhoc_le32(d + 20);
+    size_t off = 32;
+    uint32_t cs_off = 0, cs_sz = 0;
+    for (uint32_t i = 0; i < ncmds && off + 8 <= 32u + sizeofcmds; ++i) {
+      uint32_t cmd = adhoc_le32(d + off), csz = adhoc_le32(d + off + 4);
+      if (csz < 8 || off + csz > 32u + sizeofcmds) break;
+      if (cmd == ADHOC_LC_CODE_SIGNATURE && csz >= 16) {
+        cs_off = adhoc_le32(d + off + 8);
+        cs_sz = adhoc_le32(d + off + 12);
+      }
+      off += csz;
+    }
+    bool team_only = false;
+    if (cs_off && cs_sz >= 20) {
+      const uint8_t* sb = d + cs_off;
+      if (adhoc_be32(sb) == ADHOC_CSMAGIC_EMBEDDED_SIGNATURE &&
+          adhoc_be32(sb + 8) == 1 && adhoc_be32(sb + 12) == ADHOC_CSSLOT_CODEDIRECTORY) {
+        uint32_t cd_off = adhoc_be32(sb + 16);
+        if (cd_off + 88 <= adhoc_be32(sb + 4)) {
+          const uint8_t* cd = sb + cd_off;
+          uint32_t team_off = adhoc_be32(cd + 48);
+          team_only = adhoc_be32(cd + 24) == 0 && team_off > 0 &&
+              team_off < adhoc_be32(cd + 4) &&
+              strcmp((const char*)(cd + team_off), "IDROIDAPPS") == 0;
+        }
+      }
+    }
+    check(team_only, "verify team ID without app entitlements on nested code");
+    unlink(p.c_str());
+  }
+
   // 3. Thin unsigned arm64 MH_DYLIB + zero-sized LC_CODE_SIGNATURE placeholder
   {
     std::string p = std::string(dir) + "/Lib.dylib";
