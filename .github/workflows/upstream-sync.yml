@@ -42,8 +42,8 @@ jobs:
             echo "::error::Upstream changes conflict with this fork. No update PR was pushed; resolve the conflicts manually."
             exit 1
           fi
-          if [ "$(git rev-list --count origin/main..HEAD)" -eq 0 ]; then
-            echo "Upstream is already synchronized; no PR is needed."
+          if git diff --quiet origin/main HEAD; then
+            echo "Upstream has no source changes to import; no PR is needed."
             exit 0
           fi
           git push --force origin HEAD:"refs/heads/$SYNC_BRANCH"
