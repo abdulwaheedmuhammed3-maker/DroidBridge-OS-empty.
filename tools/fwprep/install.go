@@ -38,13 +38,16 @@ type firmwareSet struct {
 }
 
 const (
-	phoneDevice = "iPhone14,7"
-	macDevice   = "MacBookAir10,1"
+	phoneDevice    = "iPhone14,7"
+	phoneProDevice = "iPhone15,2"
+	macDevice      = "MacBookAir10,1"
 )
 
 // The firmwares install knows, by device. Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
-	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
+	phoneDevice:    {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
+	// iPhone 14 Pro (D73AP), iOS 27.2.1 (24B156). Sizes are from its IPSW ZIP central directory.
+	phoneProDevice: {11595753374, "141-10354-223.dmg.aea", 8522825728, "141-09733-235.dmg.aea", 2415919104, "DeviceTree.d73ap.im4p", 50817},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
 	// MacBook Air (M1): macOS 27.2.1 (26B131).
 	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "DeviceTree.j313ap.im4p", 43208},
