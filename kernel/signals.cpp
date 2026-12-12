@@ -699,11 +699,18 @@ ThreadHost* current_thread() {
   return th->magic == ThreadHost::kMagic ? th : nullptr;
 }
 
+namespace {
+bool log_guest_frame_image(uint64_t pc);
+}
+
 void log_guest_frames(uint64_t fp) {
-  // Frame-pointer walk through guest frames.
+  // Frame-pointer walk through guest frames. Add the owning shared-cache image and offset:
+  // this lets a crash be narrowed down on-device without a copy of Apple's symbol files.
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
     uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    ret &= 0x0000007FFFFFFFFFull;
+    logf("  frame %2d %#llx", i, (unsigned long long)ret);
+    log_guest_frame_image(ret);
     if (next <= fp) break;
     fp = next;
   }
@@ -734,6 +741,62 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
   out[n] = 0;
   for (char* c = out; *c; ++c)
     if (*c == '\n') *c = ' ';
+}
+
+// Find the shared-cache image whose executable segment contains a return address. The image
+// table is scanned in memory (not through one syscall per image); only the nearest image
+// header is parsed. This is crash-time diagnostic work, not a hot path.
+bool log_guest_frame_image(uint64_t pc) {
+  const uint64_t base = loader::g_cache.base;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  if (!base || !read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return false;
+
+  struct ImageInfo {
+    uint64_t address, mod_time, inode;
+    uint32_t path_offset, pad;
+  } best{};
+  bool found = false;
+  const auto* table = reinterpret_cast<const uint8_t*>(base + images[0]);
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    ImageInfo info;
+    memcpy(&info, table + static_cast<size_t>(i) * sizeof info, sizeof info);
+    if (info.address <= pc && (!found || info.address > best.address)) {
+      best = info;
+      found = true;
+    }
+  }
+  if (!found) return false;
+
+  uint32_t mh[8];  // mach_header_64
+  if (!read_guest(best.address, mh, sizeof mh) || mh[0] != 0xfeedfacf || mh[5] > (1u << 20))
+    return false;
+  static uint8_t cmds[1u << 16];
+  const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+  if (!read_guest(best.address + sizeof mh, cmds, size)) return false;
+
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+    uint32_t cmd, len;
+    memcpy(&cmd, cmds + at, 4);
+    memcpy(&len, cmds + at + 4, 4);
+    if (len < 8 || len > size - at) break;
+    if (cmd == 0x19 && len >= 72) {  // LC_SEGMENT_64
+      uint64_t vmaddr, vmsize;
+      uint32_t initprot;
+      memcpy(&vmaddr, cmds + at + 24, sizeof vmaddr);
+      memcpy(&vmsize, cmds + at + 32, sizeof vmsize);
+      memcpy(&initprot, cmds + at + 60, sizeof initprot);
+      if ((initprot & 4) && pc >= vmaddr && pc - vmaddr < vmsize) {
+        char path[256];
+        read_guest_string(base + best.path_offset, path, sizeof path);
+        const char* name = strrchr(path, '/');
+        logf("             -> %s + %#llx", name ? name + 1 : path,
+             (unsigned long long)(pc - vmaddr));
+        return true;
+      }
+    }
+    at += len;
+  }
+  return false;
 }
 
 }  // namespace
