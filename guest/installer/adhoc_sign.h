@@ -65,7 +65,11 @@ enum AdhocSignResult {
 // Code-signature SuperBlob / CodeDirectory constants (XNU osfmk/kern/cs_blobs.h).
 #define ADHOC_CSMAGIC_EMBEDDED_SIGNATURE 0xFADE0CC0u
 #define ADHOC_CSMAGIC_CODEDIRECTORY 0xFADE0C02u
+#define ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS 0xFADE7171u
+#define ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xFADE7172u
 #define ADHOC_CSSLOT_CODEDIRECTORY 0u
+#define ADHOC_CSSLOT_ENTITLEMENTS 5u
+#define ADHOC_CSSLOT_DER_ENTITLEMENTS 7u
 #define ADHOC_CS_VERSION 0x20400u
 #define ADHOC_CS_ADHOC 0x2u
 #define ADHOC_CS_HASHTYPE_SHA256 2u
@@ -114,6 +118,154 @@ static inline void adhoc_put_be64(uint8_t* p, uint64_t v) {
 
 static inline uint64_t adhoc_align_up(uint64_t v, uint64_t a) {
   return (v + (a - 1u)) & ~(a - 1u);
+}
+
+
+// The app identifier and keychain group are synthetic, private to iDroid's installer.
+// They are not Apple-issued signing credentials and do not grant Apple push entitlements.
+#define ADHOC_INSTALLER_TEAM_ID "IDROIDAPPS"
+#define ADHOC_ENTITLEMENTS_CAP 4096u
+
+struct AdhocEntitlementPayloads {
+  uint8_t xml[ADHOC_ENTITLEMENTS_CAP];
+  size_t xml_len;
+  uint8_t der[ADHOC_ENTITLEMENTS_CAP];
+  size_t der_len;
+};
+
+static inline bool adhoc_append(uint8_t* out, size_t cap, size_t* used,
+                                const void* src, size_t len) {
+  if (*used > cap || len > cap - *used) return false;
+  if (len) memcpy(out + *used, src, len);
+  *used += len;
+  return true;
+}
+
+static inline bool adhoc_der_length(uint8_t* out, size_t cap, size_t* used, size_t len) {
+  if (len < 128u) {
+    uint8_t b = (uint8_t)len;
+    return adhoc_append(out, cap, used, &b, 1);
+  }
+  uint8_t bytes[sizeof(size_t)];
+  size_t n = 0, v = len;
+  while (v) {
+    bytes[sizeof bytes - 1u - n++] = (uint8_t)v;
+    v >>= 8;
+  }
+  uint8_t count = (uint8_t)(0x80u | n);
+  return adhoc_append(out, cap, used, &count, 1) &&
+         adhoc_append(out, cap, used, bytes + sizeof bytes - n, n);
+}
+
+static inline bool adhoc_der_tlv(uint8_t* out, size_t cap, size_t* used,
+                                 const uint8_t* tag, size_t tag_len,
+                                 const uint8_t* value, size_t value_len) {
+  return adhoc_append(out, cap, used, tag, tag_len) &&
+         adhoc_der_length(out, cap, used, value_len) &&
+         adhoc_append(out, cap, used, value, value_len);
+}
+
+static inline bool adhoc_der_utf8(uint8_t* out, size_t cap, size_t* used, const char* value) {
+  static const uint8_t tag[] = {0x0c};  // UTF8String
+  return adhoc_der_tlv(out, cap, used, tag, sizeof tag,
+                       (const uint8_t*)value, strlen(value));
+}
+
+static inline bool adhoc_xml_escaped(uint8_t* out, size_t cap, size_t* used, const char* value) {
+  for (const unsigned char* p = (const unsigned char*)value; *p; ++p) {
+    const char* replacement = NULL;
+    switch (*p) {
+      case '&': replacement = "&amp;"; break;
+      case '<': replacement = "&lt;"; break;
+      case '>': replacement = "&gt;"; break;
+      case '"': replacement = "&quot;"; break;
+      case '\'': replacement = "&apos;"; break;
+      default:
+        if (!adhoc_append(out, cap, used, p, 1)) return false;
+        continue;
+    }
+    if (!adhoc_append(out, cap, used, replacement, strlen(replacement))) return false;
+  }
+  return true;
+}
+
+static inline bool adhoc_build_entitlements(const char* identifier, const char* team,
+                                            struct AdhocEntitlementPayloads* out) {
+  if (!identifier || !*identifier || !team || !*team || !out) return false;
+  size_t id_len = strlen(identifier), team_len = strlen(team);
+  if (id_len > 1024u || team_len > 32u) return false;
+  char app_id[1100];
+  int app_n = snprintf(app_id, sizeof app_id, "%s.%s", team, identifier);
+  if (app_n <= 0 || (size_t)app_n >= sizeof app_id) return false;
+
+  static const char xml_head[] =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+      "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+      "<plist version=\"1.0\"><dict>\n"
+      "<key>application-identifier</key><string>";
+  static const char xml_middle1[] =
+      "</string>\n<key>com.apple.developer.team-identifier</key><string>";
+  static const char xml_middle2[] =
+      "</string>\n<key>keychain-access-groups</key><array><string>";
+  static const char xml_tail[] = "</string></array>\n</dict></plist>\n";
+  size_t x = 0;
+  out->xml_len = 0;
+  if (!adhoc_append(out->xml, sizeof out->xml, &x, xml_head, sizeof xml_head - 1u) ||
+      !adhoc_xml_escaped(out->xml, sizeof out->xml, &x, app_id) ||
+      !adhoc_append(out->xml, sizeof out->xml, &x, xml_middle1, sizeof xml_middle1 - 1u) ||
+      !adhoc_xml_escaped(out->xml, sizeof out->xml, &x, team) ||
+      !adhoc_append(out->xml, sizeof out->xml, &x, xml_middle2, sizeof xml_middle2 - 1u) ||
+      !adhoc_xml_escaped(out->xml, sizeof out->xml, &x, app_id) ||
+      !adhoc_append(out->xml, sizeof out->xml, &x, xml_tail, sizeof xml_tail - 1u)) return false;
+  out->xml_len = x;
+
+  // DER property-list form: APPLICATION 16 { INTEGER 1, [16] constructed {
+  // SEQUENCE { UTF8String key, DER value }, ... } }. The context-specific dictionary
+  // directly contains its key/value SEQUENCE entries (there is no extra outer SEQUENCE).
+  // The keychain group value is a SEQUENCE containing one UTF8String.
+  uint8_t pairs[ADHOC_ENTITLEMENTS_CAP], pair[2048], value[1200];
+  size_t pairs_len = 0, pair_len = 0, value_len = 0;
+  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, "application-identifier") ||
+      !adhoc_der_utf8(pair, sizeof pair, &pair_len, app_id)) return false;
+  static const uint8_t seq_tag[] = {0x30};
+  if (!adhoc_der_tlv(pairs, sizeof pairs, &pairs_len, seq_tag, sizeof seq_tag, pair, pair_len)) return false;
+
+  pair_len = 0;
+  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, "com.apple.developer.team-identifier") ||
+      !adhoc_der_utf8(pair, sizeof pair, &pair_len, team) ||
+      !adhoc_der_tlv(pairs, sizeof pairs, &pairs_len, seq_tag, sizeof seq_tag, pair, pair_len)) return false;
+
+  value_len = 0;
+  if (!adhoc_der_utf8(value, sizeof value, &value_len, app_id)) return false;
+  uint8_t group_array[1300];
+  size_t group_array_len = 0;
+  if (!adhoc_der_tlv(group_array, sizeof group_array, &group_array_len,
+                     seq_tag, sizeof seq_tag, value, value_len)) return false;
+  pair_len = 0;
+  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, "keychain-access-groups") ||
+      !adhoc_append(pair, sizeof pair, &pair_len, group_array, group_array_len) ||
+      !adhoc_der_tlv(pairs, sizeof pairs, &pairs_len, seq_tag, sizeof seq_tag, pair, pair_len)) return false;
+
+  static const uint8_t context16[] = {0xbf, 0x10};
+  uint8_t context[ADHOC_ENTITLEMENTS_CAP];
+  size_t context_len = 0;
+  if (!adhoc_der_tlv(context, sizeof context, &context_len,
+                     context16, sizeof context16, pairs, pairs_len)) return false;
+
+  static const uint8_t integer_one[] = {0x02, 0x01, 0x01};
+  uint8_t root_content[ADHOC_ENTITLEMENTS_CAP];
+  size_t root_content_len = 0;
+  if (!adhoc_append(root_content, sizeof root_content, &root_content_len,
+                    integer_one, sizeof integer_one) ||
+      !adhoc_append(root_content, sizeof root_content, &root_content_len,
+                    context, context_len)) return false;
+
+  static const uint8_t application16[] = {0x7f, 0x10};
+  out->der_len = 0;
+  if (!adhoc_der_tlv(out->der, sizeof out->der, &out->der_len,
+                     application16, sizeof application16, root_content, root_content_len)) return false;
+  return true;
 }
 
 // ---- FIPS 180-4 SHA-256 --------------------------------------------------------------------
@@ -199,8 +351,9 @@ static inline void adhoc_track_end(uint64_t* max_end, uint64_t off, uint64_t sz)
 
 // Signs one thin 64-bit arm64 Mach-O slice. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
 static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t slice_len,
-                                                    const char* identifier, uint8_t** out_buf,
-                                                    size_t* out_len) {
+                                                    const char* identifier, const char* team_identifier,
+                                                    bool include_keychain_entitlements,
+                                                    uint8_t** out_buf, size_t* out_len) {
   *out_buf = NULL;
   *out_len = 0;
   if (slice_len < 32u) return ADHOC_SIGN_SKIPPED;
@@ -321,22 +474,57 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   if (dataoff > UINT32_MAX || dataoff < max_le_end) return ADHOC_SIGN_ERROR;
 
   const char* ident = (identifier && identifier[0]) ? identifier : "app";
+  const char* team = (team_identifier && team_identifier[0]) ? team_identifier : NULL;
+  if (include_keychain_entitlements && !team) return ADHOC_SIGN_ERROR;
   size_t ident_len = strlen(ident) + 1u;
-  if (ident_len > 1024u) return ADHOC_SIGN_ERROR;
+  size_t team_len = team ? strlen(team) + 1u : 0u;
+  if (ident_len > 1024u || team_len > 64u) return ADHOC_SIGN_ERROR;
 
+  struct AdhocEntitlementPayloads entitlement_payloads = {};
+  uint8_t xml_blob[ADHOC_ENTITLEMENTS_CAP + 8u];
+  uint8_t der_blob[ADHOC_ENTITLEMENTS_CAP + 8u];
+  size_t xml_blob_len = 0, der_blob_len = 0;
+  if (include_keychain_entitlements) {
+    if (!adhoc_build_entitlements(ident, team, &entitlement_payloads) ||
+        entitlement_payloads.xml_len > UINT32_MAX - 8u ||
+        entitlement_payloads.der_len > UINT32_MAX - 8u) return ADHOC_SIGN_ERROR;
+    adhoc_put_be32(xml_blob, ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS);
+    adhoc_put_be32(xml_blob + 4, (uint32_t)(entitlement_payloads.xml_len + 8u));
+    memcpy(xml_blob + 8, entitlement_payloads.xml, entitlement_payloads.xml_len);
+    xml_blob_len = entitlement_payloads.xml_len + 8u;
+    adhoc_put_be32(der_blob, ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS);
+    adhoc_put_be32(der_blob + 4, (uint32_t)(entitlement_payloads.der_len + 8u));
+    memcpy(der_blob + 8, entitlement_payloads.der, entitlement_payloads.der_len);
+    der_blob_len = entitlement_payloads.der_len + 8u;
+  }
+
+  uint32_t n_special_slots = include_keychain_entitlements ? ADHOC_CSSLOT_DER_ENTITLEMENTS : 0u;
+  uint32_t superblob_prefix = ADHOC_SB_HEADER_SIZE + (include_keychain_entitlements ? 16u : 0u);
   uint64_t n_code_slots_64 = (dataoff + ADHOC_PAGE_SIZE - 1u) / ADHOC_PAGE_SIZE;
   if (n_code_slots_64 > (UINT32_MAX / ADHOC_CS_HASH_SIZE)) return ADHOC_SIGN_ERROR;
   uint32_t n_code_slots = (uint32_t)n_code_slots_64;
 
-  uint64_t cd_hash_offset_64 = ADHOC_CD_HEADER_SIZE + ident_len;
+  uint64_t cd_hash_offset_64 = ADHOC_CD_HEADER_SIZE + ident_len + team_len +
+                               (uint64_t)n_special_slots * ADHOC_CS_HASH_SIZE;
   uint64_t cd_len_64 = cd_hash_offset_64 + (uint64_t)n_code_slots * ADHOC_CS_HASH_SIZE;
-  uint64_t sb_len_64 = ADHOC_SB_HEADER_SIZE + cd_len_64;
+  uint64_t xml_offset_64 = 0, der_offset_64 = 0;
+  uint64_t sb_len_64 = superblob_prefix + cd_len_64;
+  if (include_keychain_entitlements) {
+    xml_offset_64 = adhoc_align_up(sb_len_64, 4u);
+    der_offset_64 = adhoc_align_up(xml_offset_64 + xml_blob_len, 4u);
+    sb_len_64 = der_offset_64 + der_blob_len;
+  }
   uint64_t datasize_64 = adhoc_align_up(sb_len_64, 16u);
-  if (datasize_64 > UINT32_MAX || dataoff > UINT64_MAX - datasize_64) return ADHOC_SIGN_ERROR;
+  if (cd_hash_offset_64 > UINT32_MAX || cd_len_64 > UINT32_MAX ||
+      xml_offset_64 > UINT32_MAX || der_offset_64 > UINT32_MAX ||
+      datasize_64 > UINT32_MAX || sb_len_64 > UINT32_MAX ||
+      dataoff > UINT64_MAX - datasize_64) return ADHOC_SIGN_ERROR;
 
   uint32_t cd_hash_offset = (uint32_t)cd_hash_offset_64;
   uint32_t cd_len = (uint32_t)cd_len_64;
   uint32_t sb_len = (uint32_t)sb_len_64;
+  uint32_t xml_offset = (uint32_t)xml_offset_64;
+  uint32_t der_offset = (uint32_t)der_offset_64;
   uint32_t datasize = (uint32_t)datasize_64;
   uint64_t new_slice_len = dataoff + datasize;
   if (new_slice_len > SIZE_MAX) return ADHOC_SIGN_ERROR;
@@ -364,38 +552,59 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   adhoc_put_le64(buf + le_cmd_off + 32, new_le_vmsize);
   adhoc_put_le64(buf + le_cmd_off + 48, new_le_filesize);
 
-  // Write CS_SuperBlob + CS_CodeDirectory header + identifier.
+  // Write a SuperBlob. App and extension executables carry XML and DER entitlements
+  // in slots 5 and 7; nested helper binaries carry only the synthetic team identifier.
   uint8_t* sb = buf + dataoff;
+  uint32_t blob_count = include_keychain_entitlements ? 3u : 1u;
+  uint32_t cd_offset = superblob_prefix;
   adhoc_put_be32(sb + 0, ADHOC_CSMAGIC_EMBEDDED_SIGNATURE);
   adhoc_put_be32(sb + 4, sb_len);
-  adhoc_put_be32(sb + 8, 1u);
+  adhoc_put_be32(sb + 8, blob_count);
   adhoc_put_be32(sb + 12, ADHOC_CSSLOT_CODEDIRECTORY);
-  adhoc_put_be32(sb + 16, ADHOC_SB_HEADER_SIZE);
+  adhoc_put_be32(sb + 16, cd_offset);
+  if (include_keychain_entitlements) {
+    adhoc_put_be32(sb + 20, ADHOC_CSSLOT_ENTITLEMENTS);
+    adhoc_put_be32(sb + 24, xml_offset);
+    adhoc_put_be32(sb + 28, ADHOC_CSSLOT_DER_ENTITLEMENTS);
+    adhoc_put_be32(sb + 32, der_offset);
+  }
 
-  uint8_t* cd = sb + ADHOC_SB_HEADER_SIZE;
+  uint8_t* cd = sb + cd_offset;
   adhoc_put_be32(cd + 0, ADHOC_CSMAGIC_CODEDIRECTORY);
   adhoc_put_be32(cd + 4, cd_len);
   adhoc_put_be32(cd + 8, ADHOC_CS_VERSION);
   adhoc_put_be32(cd + 12, ADHOC_CS_ADHOC);
   adhoc_put_be32(cd + 16, cd_hash_offset);
   adhoc_put_be32(cd + 20, ADHOC_CD_HEADER_SIZE);
-  adhoc_put_be32(cd + 24, 0u);  // nSpecialSlots
+  adhoc_put_be32(cd + 24, n_special_slots);
   adhoc_put_be32(cd + 28, n_code_slots);
   adhoc_put_be32(cd + 32, (uint32_t)dataoff);
   cd[36] = (uint8_t)ADHOC_CS_HASH_SIZE;
   cd[37] = (uint8_t)ADHOC_CS_HASHTYPE_SHA256;
-  cd[38] = 0u;  // platform
+  cd[38] = 0u;
   cd[39] = (uint8_t)ADHOC_PAGE_LOG2;
-  adhoc_put_be32(cd + 40, 0u);  // spare2
-  adhoc_put_be32(cd + 44, 0u);  // scatterOffset
-  adhoc_put_be32(cd + 48, 0u);  // teamOffset
-  adhoc_put_be32(cd + 52, 0u);  // spare3
-  adhoc_put_be64(cd + 56, 0u);  // codeLimit64
+  adhoc_put_be32(cd + 40, 0u);
+  adhoc_put_be32(cd + 44, 0u);
+  adhoc_put_be32(cd + 48, team ? ADHOC_CD_HEADER_SIZE + (uint32_t)ident_len : 0u);
+  adhoc_put_be32(cd + 52, 0u);
+  adhoc_put_be64(cd + 56, 0u);
   adhoc_put_be64(cd + 64, text_fileoff);
   adhoc_put_be64(cd + 72, text_filesize);
   adhoc_put_be64(cd + 80, filetype == ADHOC_MH_EXECUTE ? ADHOC_CS_EXECSEG_MAIN_BINARY : 0u);
 
   memcpy(cd + ADHOC_CD_HEADER_SIZE, ident, ident_len);
+  if (team) memcpy(cd + ADHOC_CD_HEADER_SIZE + ident_len, team, team_len);
+  if (include_keychain_entitlements) {
+    memcpy(sb + xml_offset, xml_blob, xml_blob_len);
+    memcpy(sb + der_offset, der_blob, der_blob_len);
+    uint8_t digest[ADHOC_CS_HASH_SIZE];
+    adhoc_sha256(xml_blob, xml_blob_len, digest);
+    memcpy(cd + cd_hash_offset - ADHOC_CSSLOT_ENTITLEMENTS * ADHOC_CS_HASH_SIZE,
+           digest, sizeof digest);
+    adhoc_sha256(der_blob, der_blob_len, digest);
+    memcpy(cd + cd_hash_offset - ADHOC_CSSLOT_DER_ENTITLEMENTS * ADHOC_CS_HASH_SIZE,
+           digest, sizeof digest);
+  }
 
   // Hash each 16 KiB page of [0, dataoff).
   uint8_t* hash_dst = cd + cd_hash_offset;
@@ -412,14 +621,15 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
 
 // Signs an in-memory thin or fat Mach-O buffer. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
 static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t len,
-                                                     const char* identifier, uint8_t** out_buf,
-                                                     size_t* out_len) {
+                                                     const char* identifier, const char* team_identifier,
+                                                     bool include_keychain_entitlements,
+                                                     uint8_t** out_buf, size_t* out_len) {
   *out_buf = NULL;
   *out_len = 0;
   if (len < 32u) return ADHOC_SIGN_SKIPPED;
 
   if (adhoc_le32(data) == ADHOC_MH_MAGIC_64) {
-    return adhoc_sign_slice(data, len, identifier, out_buf, out_len);
+    return adhoc_sign_slice(data, len, identifier, team_identifier, include_keychain_entitlements, out_buf, out_len);
   }
   if (adhoc_be32(data) != ADHOC_FAT_MAGIC_BE) return ADHOC_SIGN_SKIPPED;
 
@@ -462,8 +672,8 @@ static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t
 
   for (uint32_t i = 0; i < nfat; ++i) {
     if (slices[i].cputype != ADHOC_CPU_TYPE_ARM64) continue;
-    enum AdhocSignResult sr = adhoc_sign_slice(data + slices[i].offset, slices[i].size, identifier,
-                                               &slices[i].signed_buf, &slices[i].signed_len);
+    enum AdhocSignResult sr = adhoc_sign_slice(data + slices[i].offset, slices[i].size, identifier, team_identifier,
+                                               include_keychain_entitlements, &slices[i].signed_buf, &slices[i].signed_len);
     if (sr == ADHOC_SIGN_ERROR) {
       res = ADHOC_SIGN_ERROR;
       goto cleanup;
@@ -551,7 +761,9 @@ static inline bool adhoc_read_all(int fd, uint8_t* buf, size_t len) {
 // Ad-hoc signs `path` in place (via atomic temp file + rename) if it is an unsigned arm64
 // thin or fat Mach-O regular file. Non-Mach-O files, symlinks, and already-signed binaries
 // return ADHOC_SIGN_SKIPPED without modifying the file.
-static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char* identifier) {
+static inline enum AdhocSignResult adhoc_sign_file_with_team(const char* path, const char* identifier,
+                                                                     const char* team_identifier,
+                                                                     bool include_keychain_entitlements) {
   struct stat st;
   if (lstat(path, &st) != 0) return ADHOC_SIGN_ERROR;
   if (!S_ISREG(st.st_mode) || st.st_size < 32) return ADHOC_SIGN_SKIPPED;
@@ -587,7 +799,7 @@ static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char*
 
   uint8_t* out = NULL;
   size_t out_len = 0;
-  enum AdhocSignResult res = adhoc_sign_buffer(raw, fsize, identifier, &out, &out_len);
+  enum AdhocSignResult res = adhoc_sign_buffer(raw, fsize, identifier, team_identifier, include_keychain_entitlements, &out, &out_len);
   free(raw);
   if (res != ADHOC_SIGN_SIGNED) return res;
 
@@ -618,6 +830,12 @@ static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char*
   if (!ok) unlink(tmp);
   free(tmp);
   return ok ? ADHOC_SIGN_SIGNED : ADHOC_SIGN_ERROR;
+}
+
+
+// Backwards-compatible ad-hoc signing for code that does not request an app identity.
+static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char* identifier) {
+  return adhoc_sign_file_with_team(path, identifier, NULL, false);
 }
 
 #ifdef __cplusplus

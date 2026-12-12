@@ -26,6 +26,7 @@ public final class MainActivity extends Activity {
     private PanelLink link;
     private AudioLink sound;
     private CameraLink camera;
+    private MicrophoneLink microphone;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
@@ -436,6 +437,8 @@ public final class MainActivity extends Activity {
         final PanelLink startLink = link;
         final AudioLink startSound = new AudioLink();
         sound = startSound;
+        final MicrophoneLink startMicrophone = new MicrophoneLink(this);
+        microphone = startMicrophone;
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
@@ -446,6 +449,7 @@ public final class MainActivity extends Activity {
             if (state != Kernel.State.FAILED && port > 0) {
                 startLink.start(port);
                 startSound.start(port + 1);
+                startMicrophone.start();
             }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
             if (state == Kernel.State.FAILED)
@@ -538,6 +542,8 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        if (request == MicrophoneLink.REQUEST && microphone != null)
+            microphone.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
 
     /**
@@ -573,6 +579,7 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        if (microphone != null) { microphone.stop(); microphone = null; }
         link.stop();
         if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel, this);

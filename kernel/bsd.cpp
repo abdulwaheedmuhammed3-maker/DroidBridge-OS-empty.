@@ -263,6 +263,13 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (strcmp(g_exe_path, "/usr/libexec/audiomxd")) return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
+  if (!strcmp(host_path, hostlink::kMicrophoneDevice)) {
+    // The input capture device is also owned by audiomxd. It is read-only: Android
+    // sends microphone samples into this descriptor through the hostlink.
+    if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (lflags & O_ACCMODE) != O_RDONLY)
+      return Sys::fail(d::EPERM_);
+    return host(hostlink::microphone_open(lflags & O_CLOEXEC));
+  }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
   if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
   if (!strcmp(host_path, torch::kDevice))

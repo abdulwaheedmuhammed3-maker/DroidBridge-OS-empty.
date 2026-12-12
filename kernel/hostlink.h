@@ -50,6 +50,10 @@
 // gets the 16 bytes, then the samples as they are played. One that does not keep up loses
 // whole cycles, never part of one.
 //
+// The microphone flows in the opposite direction from the speaker over an app-private
+// Unix socket. The guest opens /dev/idroid-mic for reading; ikernel creates the socket only
+// while the input device is running, checks the Android peer UID, then receives a 16-byte
+// IDMI format record (48 kHz, mono, 16-bit) followed by PCM samples.
 // The battery's fuel gauge uses a Unix socket in the Android app's private directory.
 // The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
 // record whenever it changes: u32 'IDBT', then i32 each: percent, BatteryManager status,
@@ -157,6 +161,12 @@ void changed(bool shown_by_host = false);
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
+
+// A read-only input stream from Android's microphone, available while audiomxd has
+// the iOS microphone device running.
+inline constexpr char kMicrophoneDevice[] = "/dev/idroid-mic";
+extern const char* g_microphone_socket;  // app-private filesystem socket
+int microphone_open(bool cloexec);
 
 // The speaker's volume, from the driver in the guest to the app that plays its sound:
 // /dev/idroid-volume, 8-byte records, u32 'IDVL' and f32 (0..1), one when iOS's volume

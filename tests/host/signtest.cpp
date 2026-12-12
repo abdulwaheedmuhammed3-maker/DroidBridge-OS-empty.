@@ -228,6 +228,142 @@ static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_i
   return true;
 }
 
+static bool bytes_contain(const uint8_t* data, size_t len, const char* text) {
+  const size_t n = strlen(text);
+  if (n > len) return false;
+  for (size_t i = 0; i <= len - n; ++i)
+    if (memcmp(data + i, text, n) == 0) return true;
+  return false;
+}
+
+static bool der_length_at(const uint8_t* data, size_t len, size_t* offset, size_t* value_len) {
+  if (*offset >= len) return false;
+  uint8_t first = data[(*offset)++];
+  if ((first & 0x80u) == 0) {
+    *value_len = first;
+    return *value_len <= len - *offset;
+  }
+  size_t count = first & 0x7fu;
+  if (count == 0 || count > sizeof(size_t) || count > len - *offset) return false;
+  size_t value = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (value > (SIZE_MAX >> 8)) return false;
+    value = (value << 8) | data[(*offset)++];
+  }
+  *value_len = value;
+  return value <= len - *offset;
+}
+
+static bool der_has_apple_entitlement_dictionary(const uint8_t* der, size_t len) {
+  if (len < 16 || der[0] != 0x7f || der[1] != 0x10) return false;
+  size_t off = 2, root_len = 0;
+  if (!der_length_at(der, len, &off, &root_len) || root_len != len - off) return false;
+  if (off + 3 > len || der[off] != 0x02 || der[off + 1] != 0x01 || der[off + 2] != 0x01)
+    return false;
+  off += 3;
+  if (off + 2 > len || der[off] != 0xbf || der[off + 1] != 0x10) return false;
+  off += 2;
+  size_t dictionary_len = 0;
+  if (!der_length_at(der, len, &off, &dictionary_len) || dictionary_len != len - off) return false;
+  // Apple's context-specific dictionary directly contains key/value SEQUENCEs.
+  // The first item must therefore be SEQUENCE { UTF8String key, UTF8String value },
+  // not another SEQUENCE wrapping the entire dictionary.
+  if (off + 3 > len || der[off] != 0x30) return false;
+  size_t entry_off = off + 1, entry_len = 0;
+  if (!der_length_at(der, len, &entry_off, &entry_len) ||
+      entry_off + entry_len > len || entry_off >= len || der[entry_off] != 0x0c)
+    return false;
+  return true;
+}
+
+static bool verify_keychain_slice(const uint8_t* d, size_t len, const char* want_ident,
+                                  const char* want_team) {
+  if (len < 32 || adhoc_le32(d) != ADHOC_MH_MAGIC_64) return false;
+  uint32_t ncmds = adhoc_le32(d + 16), sizeofcmds = adhoc_le32(d + 20);
+  if (32u + sizeofcmds > len) return false;
+  uint32_t cs_off = 0, cs_sz = 0;
+  uint64_t le_fileoff = 0, le_filesize = 0;
+  bool found_cs = false, found_le = false;
+  size_t off = 32;
+  for (uint32_t i = 0; i < ncmds; ++i) {
+    if (off + 8 > 32u + sizeofcmds) return false;
+    uint32_t cmd = adhoc_le32(d + off), csz = adhoc_le32(d + off + 4);
+    if (csz < 8 || off + csz > 32u + sizeofcmds) return false;
+    if (cmd == ADHOC_LC_CODE_SIGNATURE && csz >= 16) {
+      cs_off = adhoc_le32(d + off + 8);
+      cs_sz = adhoc_le32(d + off + 12);
+      found_cs = true;
+    } else if (cmd == ADHOC_LC_SEGMENT_64 &&
+               strncmp((const char*)(d + off + 8), "__LINKEDIT", 16) == 0) {
+      le_fileoff = adhoc_le64(d + off + 40);
+      le_filesize = adhoc_le64(d + off + 48);
+      found_le = true;
+    }
+    off += csz;
+  }
+  if (!found_cs || !found_le || off != 32u + sizeofcmds ||
+      (uint64_t)cs_off + cs_sz != len || le_fileoff + le_filesize != len) return false;
+
+  const uint8_t* sb = d + cs_off;
+  if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
+  uint32_t sb_len = adhoc_be32(sb + 4);
+  if (sb_len > cs_sz || adhoc_be32(sb + 8) != 3) return false;
+  uint32_t cd_off = 0, xml_off = 0, der_off = 0;
+  if (adhoc_be32(sb + 12) != ADHOC_CSSLOT_CODEDIRECTORY) return false;
+  cd_off = adhoc_be32(sb + 16);
+  if (adhoc_be32(sb + 20) != ADHOC_CSSLOT_ENTITLEMENTS) return false;
+  xml_off = adhoc_be32(sb + 24);
+  if (adhoc_be32(sb + 28) != ADHOC_CSSLOT_DER_ENTITLEMENTS) return false;
+  der_off = adhoc_be32(sb + 32);
+  if (cd_off + 88u > sb_len || xml_off + 8u > sb_len || der_off + 8u > sb_len) return false;
+
+  const uint8_t* cd = sb + cd_off;
+  if (adhoc_be32(cd) != ADHOC_CSMAGIC_CODEDIRECTORY ||
+      adhoc_be32(cd + 8) != ADHOC_CS_VERSION ||
+      adhoc_be32(cd + 12) != ADHOC_CS_ADHOC) return false;
+  uint32_t cd_len = adhoc_be32(cd + 4);
+  uint32_t hash_off = adhoc_be32(cd + 16);
+  uint32_t ident_off = adhoc_be32(cd + 20);
+  uint32_t n_special = adhoc_be32(cd + 24);
+  uint32_t n_code = adhoc_be32(cd + 28);
+  uint32_t code_limit = adhoc_be32(cd + 32);
+  uint32_t team_off = adhoc_be32(cd + 48);
+  if (cd_off + cd_len > sb_len || n_special != ADHOC_CSSLOT_DER_ENTITLEMENTS ||
+      code_limit != cs_off || !team_off || team_off >= cd_len || ident_off >= cd_len ||
+      cd[36] != 32 || cd[37] != 2 || cd[39] != ADHOC_PAGE_LOG2) return false;
+  if (strcmp((const char*)(cd + ident_off), want_ident) != 0 ||
+      strcmp((const char*)(cd + team_off), want_team) != 0) return false;
+
+  const uint8_t* xml = sb + xml_off;
+  const uint8_t* der = sb + der_off;
+  uint32_t xml_len = adhoc_be32(xml + 4), der_len = adhoc_be32(der + 4);
+  if (adhoc_be32(xml) != ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS ||
+      adhoc_be32(der) != ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS ||
+      xml_len < 8 || der_len < 10 || xml_off + xml_len > sb_len ||
+      der_off + der_len > sb_len) return false;
+  if (!bytes_contain(xml + 8, xml_len - 8, "application-identifier") ||
+      !bytes_contain(xml + 8, xml_len - 8, "IDROIDAPPS.com.example.keychain") ||
+      !bytes_contain(xml + 8, xml_len - 8, "keychain-access-groups") ||
+      !bytes_contain(der + 8, der_len - 8, "IDROIDAPPS.com.example.keychain")) return false;
+  if (!der_has_apple_entitlement_dictionary(der + 8, der_len - 8)) return false;
+
+  uint8_t digest[32];
+  adhoc_sha256(xml, xml_len, digest);
+  if (memcmp(cd + hash_off - ADHOC_CSSLOT_ENTITLEMENTS * 32u, digest, 32) != 0) return false;
+  adhoc_sha256(der, der_len, digest);
+  if (memcmp(cd + hash_off - ADHOC_CSSLOT_DER_ENTITLEMENTS * 32u, digest, 32) != 0) return false;
+
+  uint32_t expect_slots = (code_limit + ADHOC_PAGE_SIZE - 1u) / ADHOC_PAGE_SIZE;
+  if (n_code != expect_slots || hash_off + (uint64_t)n_code * 32u > cd_len) return false;
+  for (uint32_t i = 0; i < n_code; ++i) {
+    size_t start = (size_t)i * ADHOC_PAGE_SIZE;
+    size_t chunk = (code_limit - start) < ADHOC_PAGE_SIZE ? (code_limit - start) : ADHOC_PAGE_SIZE;
+    adhoc_sha256(d + start, chunk, digest);
+    if (memcmp(cd + hash_off + (size_t)i * 32u, digest, 32) != 0) return false;
+  }
+  return true;
+}
+
 int main() {
   // 1. SHA-256 NIST test vectors
   {
@@ -267,6 +403,67 @@ int main() {
           "idempotent re-sign skips already-signed MH_EXECUTE");
     std::vector<uint8_t> after;
     check(read_file(p, &after) && after == signed_bytes, "re-sign left bytes untouched");
+    unlink(p.c_str());
+  }
+
+  // 2b. App executable: team identity plus XML and DER keychain entitlements.
+  {
+    std::string p = std::string(dir) + "/KeychainRunner";
+    auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
+    check(write_file(p, raw.data(), raw.size()), "write keychain-entitled app executable");
+    check(adhoc_sign_file_with_team(p.c_str(), "com.example.keychain", "IDROIDAPPS", true) ==
+              ADHOC_SIGN_SIGNED,
+          "sign app executable with iDroid keychain entitlements");
+    std::vector<uint8_t> signed_bytes;
+    check(read_file(p, &signed_bytes), "read keychain-entitled executable");
+    check(verify_keychain_slice(signed_bytes.data(), signed_bytes.size(),
+                                "com.example.keychain", "IDROIDAPPS"),
+          "verify team ID, XML/DER entitlements, special hashes and code hashes");
+    check(adhoc_sign_file_with_team(p.c_str(), "com.example.keychain", "IDROIDAPPS", true) ==
+              ADHOC_SIGN_SKIPPED,
+          "keychain-entitled signing remains idempotent");
+    unlink(p.c_str());
+  }
+
+  // 2c. Nested unsigned framework binary: team ID, but no application keychain group.
+  {
+    std::string p = std::string(dir) + "/NestedFramework";
+    auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_DYLIB, 0x4000, 0x80);
+    check(write_file(p, raw.data(), raw.size()), "write nested framework executable");
+    check(adhoc_sign_file_with_team(p.c_str(), "com.example.framework", "IDROIDAPPS", false) ==
+              ADHOC_SIGN_SIGNED,
+          "sign nested framework with team ID only");
+    std::vector<uint8_t> signed_bytes;
+    check(read_file(p, &signed_bytes), "read team-only framework executable");
+    const uint8_t* d = signed_bytes.data();
+    uint32_t ncmds = adhoc_le32(d + 16), sizeofcmds = adhoc_le32(d + 20);
+    size_t off = 32;
+    uint32_t cs_off = 0, cs_sz = 0;
+    for (uint32_t i = 0; i < ncmds && off + 8 <= 32u + sizeofcmds; ++i) {
+      uint32_t cmd = adhoc_le32(d + off), csz = adhoc_le32(d + off + 4);
+      if (csz < 8 || off + csz > 32u + sizeofcmds) break;
+      if (cmd == ADHOC_LC_CODE_SIGNATURE && csz >= 16) {
+        cs_off = adhoc_le32(d + off + 8);
+        cs_sz = adhoc_le32(d + off + 12);
+      }
+      off += csz;
+    }
+    bool team_only = false;
+    if (cs_off && cs_sz >= 20) {
+      const uint8_t* sb = d + cs_off;
+      if (adhoc_be32(sb) == ADHOC_CSMAGIC_EMBEDDED_SIGNATURE &&
+          adhoc_be32(sb + 8) == 1 && adhoc_be32(sb + 12) == ADHOC_CSSLOT_CODEDIRECTORY) {
+        uint32_t cd_off = adhoc_be32(sb + 16);
+        if (cd_off + 88 <= adhoc_be32(sb + 4)) {
+          const uint8_t* cd = sb + cd_off;
+          uint32_t team_off = adhoc_be32(cd + 48);
+          team_only = adhoc_be32(cd + 24) == 0 && team_off > 0 &&
+              team_off < adhoc_be32(cd + 4) &&
+              strcmp((const char*)(cd + team_off), "IDROIDAPPS") == 0;
+        }
+      }
+    }
+    check(team_only, "verify team ID without app entitlements on nested code");
     unlink(p.c_str());
   }
 
