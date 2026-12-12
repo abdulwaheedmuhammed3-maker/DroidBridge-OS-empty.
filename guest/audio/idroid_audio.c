@@ -63,6 +63,9 @@ static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps g
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
 static int gMicrophone = -1;       // /dev/idroid-mic, opened only while input IO runs
+static pthread_mutex_t gMicrophoneReadLock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t gMicrophoneCarryByte;
+static bool gMicrophoneCarryValid;
 static int gHaptic = -1;           // /dev/idroid-haptic, replaced under gLock
 static atomic_bool gHapticGone = true;  // nobody is at its other end: the IO thread leaves it alone
 static int gVolumeDev = -1;        // /dev/idroid-volume: iOS's volume, one record a change
@@ -554,7 +557,10 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
     gAnchorHostTime[i] = mach_absolute_time();
     if (i == kActuator) haptic_open();  // anew: the app that was there may be gone, or back
     if (i == kMicrophone) {
+      pthread_mutex_lock(&gMicrophoneReadLock);
+      gMicrophoneCarryValid = false;
       gMicrophone = open("/dev/idroid-mic", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+      pthread_mutex_unlock(&gMicrophoneReadLock);
       if (gMicrophone < 0) {
         --gIOClients[i];
         pthread_mutex_unlock(&gLock);
@@ -576,8 +582,11 @@ static OSStatus StopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, 
   if (gIOClients[i]) --gIOClients[i];
   UInt32 n = gIOClients[i];
   if (i == kMicrophone && n == 0 && gMicrophone >= 0) {
+    pthread_mutex_lock(&gMicrophoneReadLock);
     close(gMicrophone);
     gMicrophone = -1;
+    gMicrophoneCarryValid = false;
+    pthread_mutex_unlock(&gMicrophoneReadLock);
   }
   pthread_mutex_unlock(&gLock);
   os_log(gLog, "device %u: IO stopped (client %u, %u running)", device, client, n);
@@ -626,10 +635,23 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
   if (stream == kObjMicrophoneStream) {
     if (operation != kAudioServerPlugInIOOperationReadInput || !mainBuffer)
       return kAudioHardwareNoError;
+    uint8_t* dst = (uint8_t*)mainBuffer;
     const size_t wanted = (size_t)frames * kMicrophoneBytesPerFrame;
     size_t have = 0;
+    pthread_mutex_lock(&gMicrophoneReadLock);
+    if (gMicrophoneCarryValid && wanted >= kMicrophoneBytesPerFrame && gMicrophone >= 0) {
+      uint8_t next = 0;
+      ssize_t n;
+      do { n = read(gMicrophone, &next, 1); } while (n < 0 && errno == EINTR);
+      if (n == 1) {
+        dst[0] = gMicrophoneCarryByte;
+        dst[1] = next;
+        have = kMicrophoneBytesPerFrame;
+        gMicrophoneCarryValid = false;
+      }
+    }
     while (gMicrophone >= 0 && have < wanted) {
-      ssize_t n = read(gMicrophone, (uint8_t*)mainBuffer + have, wanted - have);
+      ssize_t n = read(gMicrophone, dst + have, wanted - have);
       if (n > 0) {
         have += (size_t)n;
       } else if (n < 0 && errno == EINTR) {
@@ -638,7 +660,15 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
         break;  // no samples yet: the remainder of this input cycle is silence
       }
     }
-    if (have < wanted) memset((uint8_t*)mainBuffer + have, 0, wanted - have);
+    // A TCP stream may split the final PCM16 sample at an arbitrary byte boundary.
+    // Carry its first byte into the next input cycle instead of swapping channel phase.
+    if (have & 1u) {
+      gMicrophoneCarryByte = dst[have - 1];
+      gMicrophoneCarryValid = true;
+      --have;
+    }
+    if (have < wanted) memset(dst + have, 0, wanted - have);
+    pthread_mutex_unlock(&gMicrophoneReadLock);
     return kAudioHardwareNoError;
   }
   if (operation != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
