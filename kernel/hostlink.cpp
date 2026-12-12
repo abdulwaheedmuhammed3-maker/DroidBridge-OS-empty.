@@ -719,6 +719,7 @@ void* microphone_main(void* arg) {
     }
     if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) break;
 
+    bool accepted = false;
     if (ls >= 0 && (fds[1].revents & POLLIN)) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0) {
@@ -726,12 +727,13 @@ void* microphone_main(void* arg) {
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         client = fd;
+        accepted = true;  // fds[2] still describes the previous client, if any
       } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
         logf("ikernel: microphone link: accept failed: errno %d", errno);
       }
     }
 
-    if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+    if (client >= 0 && !accepted && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
       for (;;) {
         if (!format_ok) {
           ssize_t n = recv(client, header + header_have, sizeof header - header_have, MSG_DONTWAIT);
