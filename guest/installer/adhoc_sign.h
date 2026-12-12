@@ -67,7 +67,11 @@ enum AdhocSignResult {
 #define ADHOC_CSMAGIC_CODEDIRECTORY 0xFADE0C02u
 #define ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS 0xFADE7171u
 #define ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xFADE7172u
+#define ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS 0xFADE7171u
+#define ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xFADE7172u
 #define ADHOC_CSSLOT_CODEDIRECTORY 0u
+#define ADHOC_CSSLOT_ENTITLEMENTS 5u
+#define ADHOC_CSSLOT_DER_ENTITLEMENTS 7u
 #define ADHOC_CSSLOT_ENTITLEMENTS 5u
 #define ADHOC_CSSLOT_DER_ENTITLEMENTS 7u
 #define ADHOC_CS_VERSION 0x20400u
@@ -365,8 +369,9 @@ static inline void adhoc_track_end(uint64_t* max_end, uint64_t off, uint64_t sz)
 
 // Signs one thin 64-bit arm64 Mach-O slice. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
 static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t slice_len,
-                                                    const char* identifier, uint8_t** out_buf,
-                                                    size_t* out_len) {
+                                                    const char* identifier, const char* team_identifier,
+                                                    bool include_keychain_entitlements,
+                                                    uint8_t** out_buf, size_t* out_len) {
   *out_buf = NULL;
   *out_len = 0;
   if (slice_len < 32u) return ADHOC_SIGN_SKIPPED;
@@ -487,18 +492,44 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   if (dataoff > UINT32_MAX || dataoff < max_le_end) return ADHOC_SIGN_ERROR;
 
   const char* ident = (identifier && identifier[0]) ? identifier : "app";
+  const char* team = (team_identifier && team_identifier[0]) ? team_identifier : NULL;
+  if (include_keychain_entitlements && !team) return ADHOC_SIGN_ERROR;
   size_t ident_len = strlen(ident) + 1u;
-  if (ident_len > 1024u) return ADHOC_SIGN_ERROR;
+  size_t team_len = team ? strlen(team) + 1u : 0u;
+  if (ident_len > 1024u || team_len > 64u) return ADHOC_SIGN_ERROR;
 
+  struct AdhocEntitlementPayloads entitlement_payloads = {};
+  uint8_t xml_blob[ADHOC_ENTITLEMENTS_CAP + 8u];
+  uint8_t der_blob[ADHOC_ENTITLEMENTS_CAP + 8u];
+  size_t xml_blob_len = 0, der_blob_len = 0;
+  if (include_keychain_entitlements) {
+    if (!adhoc_build_entitlements(ident, team, &entitlement_payloads) ||
+        entitlement_payloads.xml_len > UINT32_MAX - 8u ||
+        entitlement_payloads.der_len > UINT32_MAX - 8u) return ADHOC_SIGN_ERROR;
+    adhoc_put_be32(xml_blob, ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS);
+    adhoc_put_be32(xml_blob + 4, (uint32_t)(entitlement_payloads.xml_len + 8u));
+    memcpy(xml_blob + 8, entitlement_payloads.xml, entitlement_payloads.xml_len);
+    xml_blob_len = entitlement_payloads.xml_len + 8u;
+    adhoc_put_be32(der_blob, ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS);
+    adhoc_put_be32(der_blob + 4, (uint32_t)(entitlement_payloads.der_len + 8u));
+    memcpy(der_blob + 8, entitlement_payloads.der, entitlement_payloads.der_len);
+    der_blob_len = entitlement_payloads.der_len + 8u;
+  }
+
+  uint32_t n_special_slots = include_keychain_entitlements ? ADHOC_CSSLOT_DER_ENTITLEMENTS : 0u;
+  uint32_t superblob_prefix = ADHOC_SB_HEADER_SIZE + (include_keychain_entitlements ? 16u : 0u);
   uint64_t n_code_slots_64 = (dataoff + ADHOC_PAGE_SIZE - 1u) / ADHOC_PAGE_SIZE;
   if (n_code_slots_64 > (UINT32_MAX / ADHOC_CS_HASH_SIZE)) return ADHOC_SIGN_ERROR;
   uint32_t n_code_slots = (uint32_t)n_code_slots_64;
 
-  uint64_t cd_hash_offset_64 = ADHOC_CD_HEADER_SIZE + ident_len;
+  uint64_t cd_hash_offset_64 = ADHOC_CD_HEADER_SIZE + ident_len + team_len +
+                               (uint64_t)n_special_slots * ADHOC_CS_HASH_SIZE;
   uint64_t cd_len_64 = cd_hash_offset_64 + (uint64_t)n_code_slots * ADHOC_CS_HASH_SIZE;
-  uint64_t sb_len_64 = ADHOC_SB_HEADER_SIZE + cd_len_64;
+  uint64_t sb_len_64 = superblob_prefix + cd_len_64 + xml_blob_len + der_blob_len;
   uint64_t datasize_64 = adhoc_align_up(sb_len_64, 16u);
-  if (datasize_64 > UINT32_MAX || dataoff > UINT64_MAX - datasize_64) return ADHOC_SIGN_ERROR;
+  if (cd_hash_offset_64 > UINT32_MAX || cd_len_64 > UINT32_MAX ||
+      datasize_64 > UINT32_MAX || sb_len_64 > UINT32_MAX ||
+      dataoff > UINT64_MAX - datasize_64) return ADHOC_SIGN_ERROR;
 
   uint32_t cd_hash_offset = (uint32_t)cd_hash_offset_64;
   uint32_t cd_len = (uint32_t)cd_len_64;
@@ -530,38 +561,61 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   adhoc_put_le64(buf + le_cmd_off + 32, new_le_vmsize);
   adhoc_put_le64(buf + le_cmd_off + 48, new_le_filesize);
 
-  // Write CS_SuperBlob + CS_CodeDirectory header + identifier.
+  // Write a SuperBlob. App and extension executables carry XML and DER entitlements
+  // in slots 5 and 7; nested helper binaries carry only the synthetic team identifier.
   uint8_t* sb = buf + dataoff;
+  uint32_t blob_count = include_keychain_entitlements ? 3u : 1u;
+  uint32_t cd_offset = superblob_prefix;
+  uint32_t xml_offset = cd_offset + cd_len;
+  uint32_t der_offset = xml_offset + (uint32_t)xml_blob_len;
   adhoc_put_be32(sb + 0, ADHOC_CSMAGIC_EMBEDDED_SIGNATURE);
   adhoc_put_be32(sb + 4, sb_len);
-  adhoc_put_be32(sb + 8, 1u);
+  adhoc_put_be32(sb + 8, blob_count);
   adhoc_put_be32(sb + 12, ADHOC_CSSLOT_CODEDIRECTORY);
-  adhoc_put_be32(sb + 16, ADHOC_SB_HEADER_SIZE);
+  adhoc_put_be32(sb + 16, cd_offset);
+  if (include_keychain_entitlements) {
+    adhoc_put_be32(sb + 20, ADHOC_CSSLOT_ENTITLEMENTS);
+    adhoc_put_be32(sb + 24, xml_offset);
+    adhoc_put_be32(sb + 28, ADHOC_CSSLOT_DER_ENTITLEMENTS);
+    adhoc_put_be32(sb + 32, der_offset);
+  }
 
-  uint8_t* cd = sb + ADHOC_SB_HEADER_SIZE;
+  uint8_t* cd = sb + cd_offset;
   adhoc_put_be32(cd + 0, ADHOC_CSMAGIC_CODEDIRECTORY);
   adhoc_put_be32(cd + 4, cd_len);
   adhoc_put_be32(cd + 8, ADHOC_CS_VERSION);
   adhoc_put_be32(cd + 12, ADHOC_CS_ADHOC);
   adhoc_put_be32(cd + 16, cd_hash_offset);
   adhoc_put_be32(cd + 20, ADHOC_CD_HEADER_SIZE);
-  adhoc_put_be32(cd + 24, 0u);  // nSpecialSlots
+  adhoc_put_be32(cd + 24, n_special_slots);
   adhoc_put_be32(cd + 28, n_code_slots);
   adhoc_put_be32(cd + 32, (uint32_t)dataoff);
   cd[36] = (uint8_t)ADHOC_CS_HASH_SIZE;
   cd[37] = (uint8_t)ADHOC_CS_HASHTYPE_SHA256;
-  cd[38] = 0u;  // platform
+  cd[38] = 0u;
   cd[39] = (uint8_t)ADHOC_PAGE_LOG2;
-  adhoc_put_be32(cd + 40, 0u);  // spare2
-  adhoc_put_be32(cd + 44, 0u);  // scatterOffset
-  adhoc_put_be32(cd + 48, 0u);  // teamOffset
-  adhoc_put_be32(cd + 52, 0u);  // spare3
-  adhoc_put_be64(cd + 56, 0u);  // codeLimit64
+  adhoc_put_be32(cd + 40, 0u);
+  adhoc_put_be32(cd + 44, 0u);
+  adhoc_put_be32(cd + 48, team ? ADHOC_CD_HEADER_SIZE + (uint32_t)ident_len : 0u);
+  adhoc_put_be32(cd + 52, 0u);
+  adhoc_put_be64(cd + 56, 0u);
   adhoc_put_be64(cd + 64, text_fileoff);
   adhoc_put_be64(cd + 72, text_filesize);
   adhoc_put_be64(cd + 80, filetype == ADHOC_MH_EXECUTE ? ADHOC_CS_EXECSEG_MAIN_BINARY : 0u);
 
   memcpy(cd + ADHOC_CD_HEADER_SIZE, ident, ident_len);
+  if (team) memcpy(cd + ADHOC_CD_HEADER_SIZE + ident_len, team, team_len);
+  if (include_keychain_entitlements) {
+    memcpy(sb + xml_offset, xml_blob, xml_blob_len);
+    memcpy(sb + der_offset, der_blob, der_blob_len);
+    uint8_t digest[ADHOC_CS_HASH_SIZE];
+    adhoc_sha256(xml_blob, xml_blob_len, digest);
+    memcpy(cd + cd_hash_offset - ADHOC_CSSLOT_ENTITLEMENTS * ADHOC_CS_HASH_SIZE,
+           digest, sizeof digest);
+    adhoc_sha256(der_blob, der_blob_len, digest);
+    memcpy(cd + cd_hash_offset - ADHOC_CSSLOT_DER_ENTITLEMENTS * ADHOC_CS_HASH_SIZE,
+           digest, sizeof digest);
+  }
 
   // Hash each 16 KiB page of [0, dataoff).
   uint8_t* hash_dst = cd + cd_hash_offset;
@@ -578,14 +632,15 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
 
 // Signs an in-memory thin or fat Mach-O buffer. On ADHOC_SIGN_SIGNED, *out_buf is malloc'd.
 static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t len,
-                                                     const char* identifier, uint8_t** out_buf,
-                                                     size_t* out_len) {
+                                                     const char* identifier, const char* team_identifier,
+                                                     bool include_keychain_entitlements,
+                                                     uint8_t** out_buf, size_t* out_len) {
   *out_buf = NULL;
   *out_len = 0;
   if (len < 32u) return ADHOC_SIGN_SKIPPED;
 
   if (adhoc_le32(data) == ADHOC_MH_MAGIC_64) {
-    return adhoc_sign_slice(data, len, identifier, out_buf, out_len);
+    return adhoc_sign_slice(data, len, identifier, team_identifier, include_keychain_entitlements, out_buf, out_len);
   }
   if (adhoc_be32(data) != ADHOC_FAT_MAGIC_BE) return ADHOC_SIGN_SKIPPED;
 
@@ -628,8 +683,8 @@ static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t
 
   for (uint32_t i = 0; i < nfat; ++i) {
     if (slices[i].cputype != ADHOC_CPU_TYPE_ARM64) continue;
-    enum AdhocSignResult sr = adhoc_sign_slice(data + slices[i].offset, slices[i].size, identifier,
-                                               &slices[i].signed_buf, &slices[i].signed_len);
+    enum AdhocSignResult sr = adhoc_sign_slice(data + slices[i].offset, slices[i].size, identifier, team_identifier,
+                                               include_keychain_entitlements, &slices[i].signed_buf, &slices[i].signed_len);
     if (sr == ADHOC_SIGN_ERROR) {
       res = ADHOC_SIGN_ERROR;
       goto cleanup;
@@ -717,7 +772,9 @@ static inline bool adhoc_read_all(int fd, uint8_t* buf, size_t len) {
 // Ad-hoc signs `path` in place (via atomic temp file + rename) if it is an unsigned arm64
 // thin or fat Mach-O regular file. Non-Mach-O files, symlinks, and already-signed binaries
 // return ADHOC_SIGN_SKIPPED without modifying the file.
-static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char* identifier) {
+static inline enum AdhocSignResult adhoc_sign_file_with_team(const char* path, const char* identifier,
+                                                                     const char* team_identifier,
+                                                                     bool include_keychain_entitlements) {
   struct stat st;
   if (lstat(path, &st) != 0) return ADHOC_SIGN_ERROR;
   if (!S_ISREG(st.st_mode) || st.st_size < 32) return ADHOC_SIGN_SKIPPED;
@@ -753,7 +810,7 @@ static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char*
 
   uint8_t* out = NULL;
   size_t out_len = 0;
-  enum AdhocSignResult res = adhoc_sign_buffer(raw, fsize, identifier, &out, &out_len);
+  enum AdhocSignResult res = adhoc_sign_buffer(raw, fsize, identifier, team_identifier, include_keychain_entitlements, &out, &out_len);
   free(raw);
   if (res != ADHOC_SIGN_SIGNED) return res;
 
@@ -784,6 +841,12 @@ static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char*
   if (!ok) unlink(tmp);
   free(tmp);
   return ok ? ADHOC_SIGN_SIGNED : ADHOC_SIGN_ERROR;
+}
+
+
+// Backwards-compatible ad-hoc signing for code that does not request an app identity.
+static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char* identifier) {
+  return adhoc_sign_file_with_team(path, identifier, NULL, false);
 }
 
 #ifdef __cplusplus
