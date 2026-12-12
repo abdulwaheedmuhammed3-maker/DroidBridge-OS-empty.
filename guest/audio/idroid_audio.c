@@ -34,14 +34,22 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjActuator, kObjActuatorStream };
-enum { kSpeaker, kActuator, kDeviceCount };  // the devices, as the arrays below have them
+enum {
+  kObjPlugIn = kAudioObjectPlugInObject,
+  kObjDevice = 2, kObjStream = 3,
+  kObjActuator, kObjActuatorStream,
+  kObjMicrophone, kObjMicrophoneStream
+};
+enum { kSpeaker, kActuator, kMicrophone, kDeviceCount };
 
 #define kDeviceUID CFSTR("Speaker")
 #define kActuatorUID CFSTR("Actuator")
+#define kMicrophoneUID CFSTR("Microphone")
 #define kSampleRate 48000.0
 #define kChannels 2
 #define kBytesPerFrame (kChannels * 2)
+#define kMicrophoneChannels 1
+#define kMicrophoneBytesPerFrame (kMicrophoneChannels * 2)
 // The device's clock: a time stamp every kPeriodFrames, counted from when IO started.
 #define kPeriodFrames 4800
 
@@ -54,6 +62,7 @@ static UInt64 gAnchorHostTime[kDeviceCount];  // guarded by gLock: host time of 
 static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps given so far
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
+static int gMicrophone = -1;       // /dev/idroid-mic, opened only while input IO runs
 static int gHaptic = -1;           // /dev/idroid-haptic, replaced under gLock
 static atomic_bool gHapticGone = true;  // nobody is at its other end: the IO thread leaves it alone
 static int gVolumeDev = -1;        // /dev/idroid-volume: iOS's volume, one record a change
@@ -71,6 +80,17 @@ static const AudioStreamBasicDescription kFormat = {
 };
 
 // The actuator's: the same but for its one channel.
+static const AudioStreamBasicDescription kMicrophoneFormat = {
+    .mSampleRate = kSampleRate,
+    .mFormatID = kAudioFormatLinearPCM,
+    .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+    .mBytesPerPacket = kMicrophoneBytesPerFrame,
+    .mFramesPerPacket = 1,
+    .mBytesPerFrame = kMicrophoneBytesPerFrame,
+    .mChannelsPerFrame = kMicrophoneChannels,
+    .mBitsPerChannel = 16,
+};
+
 static const AudioStreamBasicDescription kActuatorFormat = {
     .mSampleRate = kSampleRate,
     .mFormatID = kAudioFormatLinearPCM,
@@ -238,13 +258,20 @@ static OSStatus put_array(const void* items, UInt32 count, UInt32 item_size, UIn
 static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress* a, UInt32 qualifierSize,
                          const void* qualifier, UInt32 inSize, UInt32* outSize, void* out) {
   const bool output_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeOutput;
-  static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice, kObjActuator};
-  const int index = object == kObjActuator || object == kObjActuatorStream ? kActuator : kSpeaker;
-  const CFStringRef uid = index == kActuator ? kActuatorUID : kDeviceUID;
-  const AudioStreamBasicDescription* format = index == kActuator ? &kActuatorFormat : &kFormat;
+  const bool input_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeInput;
+  static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice, kObjActuator, kObjMicrophone};
+  const int index = object == kObjActuator || object == kObjActuatorStream ? kActuator :
+                    object == kObjMicrophone || object == kObjMicrophoneStream ? kMicrophone : kSpeaker;
+  const CFStringRef uid = index == kActuator ? kActuatorUID :
+                          index == kMicrophone ? kMicrophoneUID : kDeviceUID;
+  const AudioStreamBasicDescription* format = index == kActuator ? &kActuatorFormat :
+                                                 index == kMicrophone ? &kMicrophoneFormat : &kFormat;
   const UInt32 channels = format->mChannelsPerFrame;
-  const AudioObjectID device[1] = {index == kActuator ? kObjActuator : kObjDevice};
-  const AudioObjectID stream[1] = {index == kActuator ? kObjActuatorStream : kObjStream};
+  const AudioObjectID device[1] = {index == kActuator ? kObjActuator :
+                                   index == kMicrophone ? kObjMicrophone : kObjDevice};
+  const AudioObjectID stream[1] = {index == kActuator ? kObjActuatorStream :
+                                   index == kMicrophone ? kObjMicrophoneStream : kObjStream};
+  const bool stream_in_scope = index == kMicrophone ? input_side : output_side;
   switch (object) {
     case kObjPlugIn:
       switch (a->mSelector) {
@@ -262,6 +289,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
           AudioObjectID found = kAudioObjectUnknown;
           if (wanted && CFEqual(wanted, kDeviceUID)) found = kObjDevice;
           if (wanted && CFEqual(wanted, kActuatorUID)) found = kObjActuator;
+          if (wanted && CFEqual(wanted, kMicrophoneUID)) found = kObjMicrophone;
           PUT(AudioObjectID, found);
         }
         case kAudioPlugInPropertyResourceBundle: PUT(CFStringRef, CFSTR(""));
@@ -269,6 +297,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
       break;
     case kObjDevice:
     case kObjActuator:
+    case kObjMicrophone:
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioDeviceClassID);
@@ -289,11 +318,13 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         }
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-          PUT(UInt32, output_side && index == kSpeaker);  // no sound on the motor
+          PUT(UInt32, (output_side && index == kSpeaker) ||
+                      (input_side && index == kMicrophone));
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioDevicePropertyStreams: return put_array(stream, output_side, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioDevicePropertyStreams:
+          return put_array(stream, stream_in_scope, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioObjectPropertyControlList: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyNominalSampleRate: PUT(Float64, kSampleRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
@@ -329,15 +360,18 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
       break;
     case kObjStream:
     case kObjActuatorStream:
+    case kObjMicrophoneStream:
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioStreamClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, device[0]);
         case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioStreamPropertyIsActive: PUT(UInt32, 1);
-        case kAudioStreamPropertyDirection: PUT(UInt32, 0);  // output
+        case kAudioStreamPropertyDirection: PUT(UInt32, index == kMicrophone ? 1u : 0u);
         case kAudioStreamPropertyTerminalType:
-          PUT(UInt32, index == kActuator ? kAudioStreamTerminalTypeUnknown : kAudioStreamTerminalTypeSpeaker);
+          PUT(UInt32, index == kActuator ? kAudioStreamTerminalTypeUnknown :
+                      index == kMicrophone ? kAudioStreamTerminalTypeMicrophone :
+                      kAudioStreamTerminalTypeSpeaker);
         case kAudioStreamPropertyStartingChannel: PUT(UInt32, 1);
         case kAudioStreamPropertyLatency: PUT(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
@@ -356,8 +390,9 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 }
 
 static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
-  if (object == kObjDevice || object == kObjActuator) return selector == kAudioDevicePropertyNominalSampleRate;
-  if (object == kObjStream || object == kObjActuatorStream)
+  if (object == kObjDevice || object == kObjActuator || object == kObjMicrophone)
+    return selector == kAudioDevicePropertyNominalSampleRate;
+  if (object == kObjStream || object == kObjActuatorStream || object == kObjMicrophoneStream)
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
            selector == kAudioStreamPropertyPhysicalFormat;
   return false;
@@ -426,7 +461,8 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     default: {  // the stream's format: there is one
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
       const AudioStreamBasicDescription* f = inData;
-      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat : &kFormat;
+      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat :
+                                                object == kObjMicrophoneStream ? &kMicrophoneFormat : &kFormat;
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
                   f->mBitsPerChannel == own->mBitsPerChannel;
