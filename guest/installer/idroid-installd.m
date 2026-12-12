@@ -185,6 +185,36 @@ static NSString* signingIdentifier(NSString* path, NSMutableDictionary<NSString*
   return path.lastPathComponent;
 }
 
+// Adds the main executable of an .app or .appex bundle to the set receiving the
+// installer-managed application-identifier and keychain-access-groups entitlements.
+static BOOL addKeychainExecutable(NSString* bundlePath, NSMutableSet<NSString*>* paths) {
+  NSData* data = [NSData dataWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+  NSDictionary* info = data ? [NSPropertyListSerialization propertyListWithData:data
+      options:NSPropertyListImmutable format:NULL error:nil] : nil;
+  id raw = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleExecutable"] : nil;
+  if (![raw isKindOfClass:NSString.class] || ![(NSString*)raw length] ||
+      ![(NSString*)raw isEqualToString:[(NSString*)raw lastPathComponent]]) return NO;
+  NSString* executable = [[bundlePath stringByAppendingPathComponent:raw] stringByStandardizingPath];
+  struct stat st;
+  if (lstat(executable.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return NO;
+  [paths addObject:executable];
+  return YES;
+}
+
+static NSMutableSet<NSString*>* keychainExecutables(NSString* app, NSArray<NSString*>* entries) {
+  NSMutableSet<NSString*>* paths = [NSMutableSet set];
+  if (!addKeychainExecutable(app, paths)) return nil;
+  NSFileManager* fm = NSFileManager.defaultManager;
+  for (NSString* rel in entries) {
+    if (![rel.pathExtension isEqualToString:@"appex"]) continue;
+    NSString* extension = [app stringByAppendingPathComponent:rel];
+    BOOL directory = NO;
+    if ([fm fileExistsAtPath:extension isDirectory:&directory] && directory)
+      (void)addKeychainExecutable(extension, paths);
+  }
+  return paths;
+}
+
 static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSString* path, BOOL required, NSDictionary* info) {
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   NSDate* t0 = [NSDate date];
@@ -283,6 +313,8 @@ static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, 
   NSArray<NSString*>* entries = [[fm enumeratorAtPath:app] allObjects];
   NSMutableDictionary<NSString*, id>* idCache = [NSMutableDictionary dictionary];
   idCache[app] = bundleID;
+  NSMutableSet<NSString*>* keychainExecs = keychainExecutables(app, entries);
+  if (!keychainExecs) return @"Its main executable could not be identified for signing.";
   unsigned signedCount = 0;
   NSString* signError = nil;
   for (NSString* rel in entries) {
@@ -291,7 +323,10 @@ static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, 
       const char* cpath = full.fileSystemRepresentation;
       chmod(cpath, 0755);
       NSString* ident = signingIdentifier(full, idCache);
-      enum AdhocSignResult sr = adhoc_sign_file(cpath, ident.UTF8String);
+      // Give the app and each extension a stable, iDroid-private keychain group.
+      // Frameworks and helper tools receive the team string only, not app entitlements.
+      enum AdhocSignResult sr = adhoc_sign_file_with_team(
+          cpath, ident.UTF8String, ADHOC_INSTALLER_TEAM_ID, [keychainExecs containsObject:full]);
       if (sr == ADHOC_SIGN_SIGNED) {
         ++signedCount;
       } else if (sr == ADHOC_SIGN_ERROR) {
