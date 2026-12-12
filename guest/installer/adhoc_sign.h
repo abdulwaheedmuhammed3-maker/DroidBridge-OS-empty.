@@ -175,16 +175,6 @@ static inline bool adhoc_der_utf8(uint8_t* out, size_t cap, size_t* used, const 
                        (const uint8_t*)value, strlen(value));
 }
 
-static inline bool adhoc_der_pair(uint8_t* out, size_t cap, size_t* used,
-                                  const char* key, const uint8_t* value, size_t value_len) {
-  uint8_t pair[2048];
-  size_t pair_len = 0;
-  if (!adhoc_der_utf8(pair, sizeof pair, &pair_len, key) ||
-      !adhoc_append(pair, sizeof pair, &pair_len, value, value_len)) return false;
-  static const uint8_t sequence[] = {0x30};
-  return adhoc_der_tlv(out, cap, used, sequence, sizeof sequence, pair, pair_len);
-}
-
 static inline bool adhoc_xml_escaped(uint8_t* out, size_t cap, size_t* used, const char* value) {
   for (const unsigned char* p = (const unsigned char*)value; *p; ++p) {
     const char* replacement = NULL;
@@ -525,15 +515,24 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   uint64_t cd_hash_offset_64 = ADHOC_CD_HEADER_SIZE + ident_len + team_len +
                                (uint64_t)n_special_slots * ADHOC_CS_HASH_SIZE;
   uint64_t cd_len_64 = cd_hash_offset_64 + (uint64_t)n_code_slots * ADHOC_CS_HASH_SIZE;
-  uint64_t sb_len_64 = superblob_prefix + cd_len_64 + xml_blob_len + der_blob_len;
+  uint64_t xml_offset_64 = 0, der_offset_64 = 0;
+  uint64_t sb_len_64 = superblob_prefix + cd_len_64;
+  if (include_keychain_entitlements) {
+    xml_offset_64 = adhoc_align_up(sb_len_64, 4u);
+    der_offset_64 = adhoc_align_up(xml_offset_64 + xml_blob_len, 4u);
+    sb_len_64 = der_offset_64 + der_blob_len;
+  }
   uint64_t datasize_64 = adhoc_align_up(sb_len_64, 16u);
   if (cd_hash_offset_64 > UINT32_MAX || cd_len_64 > UINT32_MAX ||
+      xml_offset_64 > UINT32_MAX || der_offset_64 > UINT32_MAX ||
       datasize_64 > UINT32_MAX || sb_len_64 > UINT32_MAX ||
       dataoff > UINT64_MAX - datasize_64) return ADHOC_SIGN_ERROR;
 
   uint32_t cd_hash_offset = (uint32_t)cd_hash_offset_64;
   uint32_t cd_len = (uint32_t)cd_len_64;
   uint32_t sb_len = (uint32_t)sb_len_64;
+  uint32_t xml_offset = (uint32_t)xml_offset_64;
+  uint32_t der_offset = (uint32_t)der_offset_64;
   uint32_t datasize = (uint32_t)datasize_64;
   uint64_t new_slice_len = dataoff + datasize;
   if (new_slice_len > SIZE_MAX) return ADHOC_SIGN_ERROR;
@@ -566,8 +565,6 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   uint8_t* sb = buf + dataoff;
   uint32_t blob_count = include_keychain_entitlements ? 3u : 1u;
   uint32_t cd_offset = superblob_prefix;
-  uint32_t xml_offset = cd_offset + cd_len;
-  uint32_t der_offset = xml_offset + (uint32_t)xml_blob_len;
   adhoc_put_be32(sb + 0, ADHOC_CSMAGIC_EMBEDDED_SIGNATURE);
   adhoc_put_be32(sb + 4, sb_len);
   adhoc_put_be32(sb + 8, blob_count);
