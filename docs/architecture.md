@@ -180,8 +180,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   registry has no motion services).
 - **Audio (`AudioLink.java`, `MicrophoneLink.java`).** Plays guest speaker audio through
   Android's `AudioTrack`; the guest can also capture mono PCM16 microphone input through
-  `AudioRecord`, the hostlink's port two after the panel, and the guest's `/dev/idroid-mic`
-  CoreAudio input device. Android's `RECORD_AUDIO` permission is requested only when an iOS app
+  `AudioRecord`, an app-private Unix socket authenticated by peer UID, and the guest's
+  `/dev/idroid-mic` CoreAudio input device. Android's `RECORD_AUDIO` permission is requested only when an iOS app
   starts input. The bridge currently runs while the iDroid activity is active; it is not yet a
   background-call foreground service. iOS controls its own output volume with the volume keys,
   and Android's media volume scales on top.
