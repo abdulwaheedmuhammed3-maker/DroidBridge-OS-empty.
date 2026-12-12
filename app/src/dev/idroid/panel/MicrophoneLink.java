@@ -185,7 +185,10 @@ final class MicrophoneLink {
                     recorder.release();
                 }
             } catch (IOException | RuntimeException e) {
-                if (running && !permissionDenied) Log.w(TAG, "Microphone capture disconnected", e);
+                // A missing socket means no iOS app is using the microphone yet; retry quietly.
+                // Only report failures after a capture client was actually connected.
+                if (running && !permissionDenied && activeSocket != null)
+                    Log.w(TAG, "Microphone capture disconnected", e);
             } finally {
                 activeSocket = null;
             }
