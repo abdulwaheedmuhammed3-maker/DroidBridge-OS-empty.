@@ -90,6 +90,7 @@ int main(int argc, char** argv) {
   const char* scratch = nullptr;
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
+  const char* microphone_socket = nullptr;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -138,6 +139,7 @@ int main(int argc, char** argv) {
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
+    else if (!strcmp(argv[i], "--microphone-socket") && i + 1 < argc) microphone_socket = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -205,6 +207,7 @@ int main(int argc, char** argv) {
     logf("ikernel: battery link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
   if (torch_socket) hostlink::serve_torch(torch_socket);
+  if (microphone_socket) hostlink::g_microphone_socket = strdup(microphone_socket);
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
