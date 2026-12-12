@@ -670,30 +670,21 @@ void* audio_main(void* arg) {
 // ---- the microphone ----
 
 constexpr uint32_t kMicrophoneMagic = 0x494D4449;  // 'IDMI'
+const char* g_microphone_socket = nullptr;
 
-// Android connects only while the guest's input device is running. The first record
+struct MicrophoneArgs {
+  int sink;
+  int listener;
+};
+
+// Android connects only while the guest's input device is running. The listener lives in
+// the app's 0700 files directory and accepts only the iDroid app UID. The first record
 // describes the fixed capture format; following bytes are signed 16-bit mono PCM.
 void* microphone_main(void* arg) {
-  const int sink = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  int ls = -1;
-  if (g_port > 0 && g_port + 2 <= 65535) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    if (ls >= 0) setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    const char* bind_label = "127.0.0.1";
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 2));
-    sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: microphone link: cannot listen on %s:%d: errno %d", bind_label, g_port + 2, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: microphone link on %s:%d", bind_label, g_port + 2);
-    }
-  }
-
+  auto* args = static_cast<MicrophoneArgs*>(arg);
+  const int sink = args->sink;
+  const int ls = args->listener;
+  delete args;
   int client = -1;
   uint8_t header[16] = {};
   size_t header_have = 0;
@@ -720,12 +711,17 @@ void* microphone_main(void* arg) {
     if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) break;
 
     bool accepted = false;
-    if (ls >= 0 && (fds[1].revents & POLLIN)) {
+    if (fds[1].revents & POLLIN) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0) {
+        ucred peer{};
+        socklen_t peer_len = sizeof peer;
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 ||
+            peer.uid != getuid()) {
+          close(fd);
+          continue;
+        }
         drop_client();
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         client = fd;
         accepted = true;  // fds[2] still describes the previous client, if any
       } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -776,57 +772,56 @@ void* microphone_main(void* arg) {
   }
 
   drop_client();
-  if (ls >= 0) close(ls);
+  close(ls);
+  if (g_microphone_socket) unlink(g_microphone_socket);
   close(sink);
   return nullptr;
 }
 
-}  // namespace
-
-int audio_open(bool cloexec) {
-  g_audio_owner = getpid();  // the speaker's server: it, and no other, reports the volume
-  // Records, so that a write is taken whole or not at all.
-  int pair[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
-  fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
-  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
-  pthread_t t;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  int e = create_host_thread(&t, &attr, audio_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
-  pthread_attr_destroy(&attr);
-  if (e != 0) {
-    close(pair[0]);
-    close(pair[1]);
-    errno = e;
-    return -1;
-  }
-  return pair[1];
-}
-
 int microphone_open(bool cloexec) {
+  if (!g_microphone_socket) { errno = ENOENT; return -1; }
+  int listener = listen_unix(g_microphone_socket, "microphone");
+  if (listener < 0) return -1;
+
   // A stream socket lets CoreAudio request arbitrary frame counts without discarding
   // the tail of Android's 10 ms capture packets.
   int pair[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
+    int e = errno;
+    close(listener);
+    unlink(g_microphone_socket);
+    errno = e;
+    return -1;
+  }
   int flags = fcntl(pair[1], F_GETFL);
   if (flags < 0 || fcntl(pair[1], F_SETFL, flags | O_NONBLOCK) != 0) {
     int e = errno;
-    close(pair[0]); close(pair[1]); errno = e;
+    close(listener);
+    close(pair[0]); close(pair[1]);
+    unlink(g_microphone_socket);
+    errno = e;
     return -1;
   }
   if (!cloexec) fcntl(pair[1], F_SETFD, 0);
+  auto* args = new (std::nothrow) MicrophoneArgs{pair[0], listener};
+  if (!args) {
+    close(listener);
+    close(pair[0]); close(pair[1]);
+    unlink(g_microphone_socket);
+    errno = ENOMEM;
+    return -1;
+  }
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  int e = create_host_thread(&t, &attr, microphone_main,
-                             reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
+  int e = create_host_thread(&t, &attr, microphone_main, args);
   pthread_attr_destroy(&attr);
   if (e != 0) {
-    close(pair[0]);
-    close(pair[1]);
+    delete args;
+    close(listener);
+    close(pair[0]); close(pair[1]);
+    unlink(g_microphone_socket);
     errno = e;
     return -1;
   }
