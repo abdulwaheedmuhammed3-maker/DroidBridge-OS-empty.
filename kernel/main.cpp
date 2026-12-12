@@ -46,7 +46,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
+          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--microphone-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
