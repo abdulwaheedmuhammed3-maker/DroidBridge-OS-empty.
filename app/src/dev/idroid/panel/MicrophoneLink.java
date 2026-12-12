@@ -8,7 +8,6 @@ import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
-import android.os.Looper;
 import android.util.Log;
 
 import java.io.DataOutputStream;
@@ -100,10 +99,6 @@ final class MicrophoneLink {
                 permissionResult(false);
                 return;
             }
-            if (Looper.myLooper() != Looper.getMainLooper()) {
-                permissionResult(false);
-                return;
-            }
             activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST);
         });
         synchronized (permissionLock) {
@@ -182,7 +177,7 @@ final class MicrophoneLink {
                     } catch (IllegalStateException ignored) { }
                     recorder.release();
                 }
-            } catch (IOException | SecurityException | IllegalStateException e) {
+            } catch (IOException | RuntimeException e) {
                 if (running && !permissionDenied) Log.w(TAG, "Microphone capture disconnected", e);
             } finally {
                 activeSocket = null;
