@@ -4,16 +4,18 @@ package dev.idroid.panel;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.util.Log;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -42,17 +44,19 @@ final class MicrophoneLink {
     private volatile boolean permissionDenied;
     private boolean permissionResolved;
     private boolean permissionGranted;
-    private int port;
     private Thread thread;
-    private volatile Socket activeSocket;
+    private volatile LocalSocket activeSocket;
 
     MicrophoneLink(Activity activity) {
         this.activity = activity;
     }
 
-    synchronized void start(int port) {
-        if (running || port <= 0 || port > 65533) return;
-        this.port = port;
+    static File socketPath(Context context) {
+        return new File(Kernel.home(context), "microphone.sock");
+    }
+
+    synchronized void start() {
+        if (running) return;
         running = true;
         permissionDenied = false;
         thread = new Thread(this::run, "microphone-link");
@@ -68,7 +72,7 @@ final class MicrophoneLink {
         synchronized (permissionLock) {
             permissionLock.notifyAll();
         }
-        Socket s = activeSocket;
+        LocalSocket s = activeSocket;
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
@@ -117,9 +121,11 @@ final class MicrophoneLink {
 
     private void run() {
         while (running && !permissionDenied) {
-            try (Socket socket = new Socket()) {
-                socket.connect(new InetSocketAddress("127.0.0.1", port), 1000);
-                socket.setTcpNoDelay(true);
+            try (LocalSocket socket = new LocalSocket()) {
+                socket.connect(new LocalSocketAddress(
+                        socketPath(activity).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+                if (socket.getPeerCredentials().getUid() != android.os.Process.myUid())
+                    throw new IOException("Microphone socket has an unexpected peer UID");
                 activeSocket = socket;
 
                 // The TCP listener exists only while the guest input device is active.
