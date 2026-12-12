@@ -3,9 +3,8 @@
 # artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
 # once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
 #
-# Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
-# project's key, so a build installs over the last one. Without it (pull requests from forks)
-# a key made for the run signs it; a tag will not be released that way.
+# Signing: ANDROID_KEYSTORE is the private, persistent signing key for this fork. A per-run key
+# cannot update an already installed app, so this fork refuses to build an installable APK without it.
 name: APK
 
 on:
@@ -144,13 +143,11 @@ jobs:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
         run: |
           mkdir -p build
-          if [ -n "$KEYSTORE" ]; then
-            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
-          else
-            echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::Set the repository Actions secret ANDROID_KEYSTORE to the base64-encoded iDroid Fork signing keystore. A temporary key would break future updates."; exit 1
           fi
+          printf '%s' "$KEYSTORE" | base64 --decode > build/debug.keystore
+          keytool -list -keystore build/debug.keystore -storepass android -alias debug >/dev/null
 
       - name: APK
         run: |
@@ -158,7 +155,7 @@ jobs:
           # Version metadata may be unknown on forks without tags; fail only when a runtime component is missing.
           if grep -E '^build-apk\.sh: no (build/|Go:)' build/apk.log; then exit 1; fi
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
-          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
+          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-Fork-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
           (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
