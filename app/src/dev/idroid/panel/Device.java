@@ -11,9 +11,9 @@ import java.nio.file.Files;
 
 /**
  * Each device has its own firmware (tools/fwprep/install.go lists the same members).
- * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
- * and files/mac/ respectively. The guide's welcome step or Settings selects one device at
- * a time and records its model in files/device, absent for the phone.
+ * The iPhone 14 uses files/; the iPhone 14 Pro, Apple Watch, iPad and Mac use files/pro/,
+ * files/watch/, files/pad/ and files/mac/ respectively. The guide's welcome step or Settings
+ * selects one device at a time and records its model in files/device, absent for the iPhone 14.
  */
 enum Device {
     PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
@@ -24,6 +24,15 @@ enum Device {
             new long[] {51588L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /** iPhone 14 Pro (D73AP): iOS 27.2.1 (24B156), in its own files/pro/ root and downloads. */
+    PHONE_PRO("iPhone15,2", "iPhone 14 Pro", "iPhone", "iOS", "27.2.1", "24B156", "pro",
+            "https://updates.cdn-apple.com/2026FallFCS/c8706739-7c62-4ce1-82dd-5cae7bb63fbe/"
+                    + "iPhone15,2_27.2.1_24B156_Restore.ipsw",
+            11595753374L,
+            new String[] {"Firmware/all_flash/DeviceTree.d73ap.im4p", "141-09733-235.dmg.aea", "141-10354-223.dmg.aea"},
+            new long[] {50837L, 2415919104L, 8522825728L},
+            new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1179f / 2556f, 1179),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -104,8 +113,12 @@ enum Device {
      * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
+    boolean phone() {
+        return this == PHONE || this == PHONE_PRO;
+    }
+
     boolean ios() {
-        return this == PHONE || this == PAD;
+        return phone() || this == PAD;
     }
 
     /** The device tree's file name (the download keeps the base name). */
@@ -126,7 +139,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH};
+        return new Device[] {PHONE, PHONE_PRO, PAD, MAC, WATCH};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
@@ -161,7 +174,7 @@ enum Device {
      * and it instead (styles kept).
      */
     CharSequence words(CharSequence text) {
-        if (this == PHONE || text == null) return text;
+        if (phone() || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
         String[][] swaps = {{PHONE.name, name}, {PHONE.kind, kind}, {PHONE.system, system}};
         for (String[] swap : swaps)
