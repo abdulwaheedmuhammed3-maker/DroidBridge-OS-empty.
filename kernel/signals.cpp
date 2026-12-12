@@ -744,6 +744,7 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
 }
 
 // Find the shared-cache image whose executable segment contains a return address. The image
+// attribution is emitted only while reporting a crash; it adds no work to normal frame rendering.
 // table is scanned in memory (not through one syscall per image); only the nearest image
 // header is parsed. This is crash-time diagnostic work, not a hot path.
 bool log_guest_frame_image(uint64_t pc) {
