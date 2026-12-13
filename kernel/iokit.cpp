@@ -2759,8 +2759,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool aks_call = cls == "AppleKeyStore";
       if (aks_call && log_on(Log::kAks)) {
         // These arguments can include the user's guest passcode. Log shape only, never bytes.
-        logf("AppleKeyStore selector %u type %u (in %zu scalars/%zu bytes, out %u scalars/%u bytes)",
-             selector, cn.type, scalars.size(), inband.size(), scalar_out, inband_out);
+        // Include out-of-line capacity: some AppleKeyStore methods return their structures there.
+        logf("AppleKeyStore selector %u type %u (in %zu scalars/%zu bytes, ool in %llu; "
+             "out %u scalars/%u bytes, ool capacity %llu)",
+             selector, cn.type, scalars.size(), inband.size(), (unsigned long long)ool_in_size,
+             scalar_out, inband_out, (unsigned long long)ool_out);
       }
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (aks_call) {
