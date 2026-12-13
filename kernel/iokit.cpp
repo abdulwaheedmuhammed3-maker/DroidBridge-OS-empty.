@@ -2756,13 +2756,26 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
+      const bool aks_call = cls == "AppleKeyStore";
+      if (aks_call && log_on(Log::kAks)) {
+        // These arguments can include the user's guest passcode. Log shape only, never bytes.
+        logf("AppleKeyStore selector %u type %u (in %zu scalars/%zu bytes, out %u scalars/%u bytes)",
+             selector, cn.type, scalars.size(), inband.size(), scalar_out, inband_out);
+      }
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
-        char hex[400] = {};
-        uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
-        for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
-        logf("  io_connect_method body(%u): %s", rq.size, hex);
-        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
-             selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+        if (aks_call) {
+          // Do not dump an AppleKeyStore request: passcodes and key material may be in it.
+          logf("IOConnectCall AppleKeyStore type %u selector %u (payload redacted; in %zu/%zu, out %u/%u/%llu)",
+               cn.type, selector, scalars.size(), inband.size(), scalar_out, inband_out,
+               (unsigned long long)ool_out);
+        } else {
+          char hex[400] = {};
+          uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
+          for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
+          logf("  io_connect_method body(%u): %s", rq.size, hex);
+          logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
+               selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+        }
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
