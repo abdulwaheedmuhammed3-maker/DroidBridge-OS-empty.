@@ -235,6 +235,15 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+            android.content.SharedPreferences guestPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean showGuestLockScreen = guestPrefs.getBoolean(GuestFiles.IOS_GUEST_LOCK_SCREEN, false);
+            ui.switchRow(guest, "Show iOS guest lock screen (experimental)",
+                    showGuestLockScreen ? "On · guest lock screen can appear" : "Off · iOS opens directly to Home",
+                    showGuestLockScreen, (button, checked) -> {
+                        guestPrefs.edit().putBoolean(GuestFiles.IOS_GUEST_LOCK_SCREEN, checked).apply();
+                        button.post(this::render);
+                    });
+            ui.footer(guest, "Applies the next time iDroid boots. This changes only the iOS guest and never changes your Android phone lock. Native iOS passcode and Face ID are not supported yet: this guest has no Secure Enclave or TrueDepth implementation.");
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
