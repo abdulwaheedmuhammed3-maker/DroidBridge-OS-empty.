@@ -436,7 +436,7 @@ struct Client {
 
 class Host {
  public:
-  bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
+  bool start(DisplayOut* display, uint64_t surface_ram_bytes, uint32_t mode_width, uint32_t mode_height) {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
@@ -471,8 +471,10 @@ class Host {
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
     if (display) {
-      window.mode_width = static_cast<uint16_t>(display->width());
-      window.mode_height = static_cast<uint16_t>(display->height());
+      // The guest sees its full logical display mode; the native window may be smaller.
+      // reims-vgpu's window presenter scales the guest picture into the output buffer.
+      window.mode_width = static_cast<uint16_t>(mode_width);
+      window.mode_height = static_cast<uint16_t>(mode_height);
       rvg_android_set_native_window(display->window());
       config.window = &window;
     }
@@ -3249,6 +3251,7 @@ int main(int argc, char** argv) {
   const char* relay = nullptr;
   const char* driver = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
+  uint32_t render_width = 0, render_height = 0;
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
@@ -3257,6 +3260,10 @@ int main(int argc, char** argv) {
       relay = argv[++arg];
     } else if (!strcmp(argv[arg], "--mode") && arg + 1 < argc &&
                sscanf(argv[arg + 1], "%ux%u", &mode_width, &mode_height) == 2) {
+      arg++;
+    } else if (!strcmp(argv[arg], "--render-mode") && arg + 1 < argc &&
+               sscanf(argv[arg + 1], "%ux%u", &render_width, &render_height) == 2 &&
+               render_width >= 320 && render_width <= 8192 && render_height >= 320 && render_height <= 8192) {
       arg++;
     } else if (!strcmp(argv[arg], "--surface-ram") && arg + 1 < argc) {
       surface_ram_mib = strtoull(argv[++arg], nullptr, 0);
@@ -3287,7 +3294,7 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH] [--render-mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--no-frame-hint] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
@@ -3339,8 +3346,12 @@ int main(int argc, char** argv) {
   threads::install();
   static Host host;
   static DisplayOut display(say);
-  if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
-  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+  if (render_width == 0 || render_height == 0) {
+    render_width = mode_width;
+    render_height = mode_height;
+  }
+  if (relay && !display.start(render_width, render_height, relay)) relay = nullptr;
+  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20, mode_width, mode_height)) return 1;
   started.store(true);
   std::thread([dump_set] {
     for (int sig;;)
