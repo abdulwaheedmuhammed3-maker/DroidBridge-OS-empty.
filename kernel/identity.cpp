@@ -70,15 +70,24 @@ unsigned display_scale() { return g_scale; }
 bool configure_display(const char* spec) {
   if (!phone()) return false;
   // Accept only the phone layouts offered by the app. No changes to the stored identity.
-  for (unsigned points : {320u, 346u, 390u, 460u, 520u}) {
+  const unsigned native_width = g_id.panel_width;
+  const unsigned native_height = g_id.panel_height;
+  const unsigned native_ppi = g_id.panel_ppi;
+  if (!native_width || !native_height || !native_ppi) return false;
+  for (unsigned points : {320u, 346u, 390u, 393u, 460u, 520u}) {
     for (unsigned scale : {2u, 3u}) {
-      unsigned w = points * scale, h = 2 * ((points * 422 + 195) / 390) * scale;
+      const unsigned w = points * scale;
+      // Match PhoneDisplay.java: round the logical height to an even number of points,
+      // using this device's native aspect ratio (not the iPhone 14's fixed 422/390).
+      const unsigned height_points =
+          2 * ((points * native_height + native_width) / (2 * native_width));
+      const unsigned h = height_points * scale;
       char mode[32];
       snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
       if (strcmp(spec, mode)) continue;
       g_id.panel_width = w;
       g_id.panel_height = h;
-      g_id.panel_ppi = (460 * w + 585) / 1170;
+      g_id.panel_ppi = (native_ppi * w + native_width / 2) / native_width;
       g_scale = scale;
       return true;
     }
