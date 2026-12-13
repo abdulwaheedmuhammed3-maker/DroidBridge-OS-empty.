@@ -122,14 +122,15 @@ final class Gpu {
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-                // The pictures are the guest's panel (--mode): the app lays the panel out by
-                // them, and the identity says what the guest was told to draw. A watch's stay the
-                // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
+                // --mode is the guest's full-resolution display (UIKit layout and touch space).
+                // --render-mode sizes only the host's output buffer; reims-vgpu scales the final
+                // presentation into it. A 2x quality choice therefore leaves the guest at @3x.
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
                 } else if (display != null) {
-                    Collections.addAll(cmd, "--mode", display.mode());
+                    Collections.addAll(cmd, "--mode", display.mode(),
+                            "--render-mode", display.renderMode());
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)

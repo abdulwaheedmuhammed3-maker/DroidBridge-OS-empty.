@@ -202,7 +202,8 @@ public final class SettingsActivity extends Activity {
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), display.scale + "× · " + display.mode(),
+            row(screen, getString(R.string.phone_quality),
+                    display.renderScale + "× render · " + display.renderMode(),
                     v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
@@ -292,10 +293,11 @@ public final class SettingsActivity extends Activity {
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
-            if (n == (zoom ? current.points : current.scale)) checked = i;
-            PhoneDisplay mode = zoom ? new PhoneDisplay(current.device, n, current.scale)
+            if (n == (zoom ? current.points : current.renderScale)) checked = i;
+            PhoneDisplay mode = zoom ? new PhoneDisplay(current.device, n, current.renderScale)
                     : new PhoneDisplay(current.device, current.points, n);
-            labels[i] = zoom ? getString(R.string.phone_points, n) : n + "× · " + mode.mode();
+            labels[i] = zoom ? getString(R.string.phone_points, n)
+                    : n + "× render · " + mode.renderMode();
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();
