@@ -22,10 +22,12 @@ import java.util.zip.ZipFile;
  * the root at every boot, so that they are always of the package's build: the speaker's
  * driver (guest/audio, scripts/build-audio.sh), which scripts/install-audio.sh puts there
  * from a computer, the installer and DNS daemons, and the optional camera provider.
- * The app also installs the managed preference for an 8-bit framebuffer.
+ * The app also installs the managed preferences for an 8-bit framebuffer and the guest
+ * lock-screen policy. The latter never changes Android's own device lock.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
+    static final String IOS_GUEST_LOCK_SCREEN = "ios_guest_lock_screen";
 
     private GuestFiles() { }
 
@@ -47,9 +49,47 @@ final class GuestFiles {
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
+        guestLockScreen(c, root);
         timeZone(root);
         registry(c, root);
         camera(c, root);
+    }
+
+    /**
+     * Controls only SpringBoard inside the iOS guest. Off preserves iDroid's usual
+     * no-lock-screen behaviour; on allows the guest's lock screen to appear. The setting
+     * is stored in Android app preferences and applied at each guest boot. It does not
+     * read, change, or depend on Android's own screen-lock or biometric settings.
+     *
+     * This is a display/auto-lock policy only, not passcode or Face ID support. iDroid
+     * currently has no Secure Enclave or TrueDepth implementation for the guest.
+     */
+    private static void guestLockScreen(Context c, File root) {
+        boolean show = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(IOS_GUEST_LOCK_SCREEN, false);
+        File f = new File(root, "private/var/Managed Preferences/mobile/com.apple.springboard.plist");
+        try {
+            if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs())
+                throw new IOException("no " + f.getParent());
+            String policy = show ? "<false/>" : "<true/>";
+            String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                    + "<plist version=\"1.0\">\n<dict>\n"
+                    + "\t<key>SBDontLockEver</key>\n\t" + policy + "\n"
+                    + "</dict>\n</plist>\n";
+            android.util.AtomicFile atomic = new android.util.AtomicFile(f);
+            FileOutputStream out = atomic.startWrite();
+            try {
+                out.write(plist.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                atomic.finishWrite(out);
+                f.setReadable(true, false);
+            } catch (IOException e) {
+                atomic.failWrite(out);
+                throw e;
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "cannot set the iOS guest lock-screen policy", e);
+        }
     }
 
     private static void camera(Context c, File root) {
