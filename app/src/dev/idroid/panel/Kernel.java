@@ -79,10 +79,10 @@ final class Kernel {
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
         PhoneDisplay display = null;
-        if (device == Device.PHONE) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        if (device.phone()) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.prefs(device), Context.MODE_PRIVATE);
             try {
-                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
+                display = new PhoneDisplay(device, prefs.getInt(PhoneDisplay.WIDTH, device.panelWidth / 3),
                         prefs.getInt(PhoneDisplay.SCALE, 3)).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
@@ -258,8 +258,9 @@ final class Kernel {
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */
     static synchronized void restartPhone(Context c) {
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
-        switchTo(c, Device.PHONE);
+        Device device = Device.current(c);
+        if (!device.phone() || !hasFirmware(c)) return;
+        switchTo(c, device);
         boot(c);
     }
 
