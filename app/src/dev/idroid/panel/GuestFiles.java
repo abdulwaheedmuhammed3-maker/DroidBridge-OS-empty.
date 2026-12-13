@@ -71,11 +71,15 @@ final class GuestFiles {
         try {
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs())
                 throw new IOException("no " + f.getParent());
-            String policy = show ? "<false/>" : "<true/>";
+            if (show) {
+                // Match fwprep's -lockscreen behaviour: leave the firmware's own policy alone.
+                if (f.exists() && !f.delete()) throw new IOException("cannot remove " + f);
+                return;
+            }
             String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                     + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
                     + "<plist version=\"1.0\">\n<dict>\n"
-                    + "\t<key>SBDontLockEver</key>\n\t" + policy + "\n"
+                    + "\t<key>SBDontLockEver</key>\n\t<true/>\n"
                     + "</dict>\n</plist>\n";
             android.util.AtomicFile atomic = new android.util.AtomicFile(f);
             FileOutputStream out = atomic.startWrite();
