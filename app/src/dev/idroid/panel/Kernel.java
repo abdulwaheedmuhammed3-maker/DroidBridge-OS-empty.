@@ -75,6 +75,12 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         cmd.add("--microphone-socket");
         cmd.add(MicrophoneLink.socketPath(c).getPath());
+        if (Device.current(c).phone()) {
+            // Trace AppleKeyStore selector shapes while passcode support is investigated.
+            // The kernel records counts and sizes only; request bytes are always redacted.
+            cmd.add("--log");
+            cmd.add("aks");
+        }
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
         Device device = Device.current(c);
