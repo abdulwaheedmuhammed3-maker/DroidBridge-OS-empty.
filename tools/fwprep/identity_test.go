@@ -27,9 +27,9 @@ func TestWriteIPhone14ProIdentityIncludesNativePanel(t *testing.T) {
 		t.Fatal(err)
 	}
 	dt := &dtNode{props: []dtProp{
-		{name: "model", value: []byte("iPhone15,2\\x00")},
-		{name: "compatible", value: []byte("D73AP\\x00iPhone15,2\\x00AppleARM\\x00")},
-		{name: "target-type", value: []byte("D73\\x00")},
+		{name: "model", value: []byte("iPhone15,2\x00")},
+		{name: "compatible", value: []byte("D73AP\x00iPhone15,2\x00AppleARM\x00")},
+		{name: "target-type", value: []byte("D73\x00")},
 	}}
 	if err := writeIdentity(dir, dt); err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestWriteIPhone14ProIdentityIncludesNativePanel(t *testing.T) {
 		"panel_ppi=460",
 	} {
 		if !strings.Contains(string(b), want) {
-			t.Errorf("identity is missing %q:\\n%s", want, b)
+			t.Errorf("identity is missing %q:\n%s", want, b)
 		}
 	}
 }
